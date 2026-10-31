@@ -55,6 +55,9 @@ class LoggingHelper:
 
 def get_env_maker(env_name: str) -> Callable:
     """Get the appropriate make_env function for the environment."""
+    if env_name.startswith('libero-'):
+        from envs.libero_utils import LiberoEnv
+        return lambda *args, **kwargs: LiberoEnv(evaluation=True)
     from envs.robomimic_utils import is_robomimic_env
     from envs.env_utils import GYMNASIUM_ROBOTICS_ADROITHAND_ENVS
 
@@ -134,10 +137,14 @@ def save_rolling_checkpoint(
     with open(agent_path, 'wb') as f:
         pickle.dump(flax.serialization.to_state_dict(agent), f)
 
-    with open(buffer_path, 'wb') as f:
-        pickle.dump(replay_buffer, f)
+    save_replay = os.environ.get('OGPO_SAVE_REPLAY_BUFFER', '1') == '1'
+    if save_replay:
+        with open(buffer_path, 'wb') as f:
+            pickle.dump(replay_buffer, f)
+    elif os.path.exists(buffer_path):
+        os.unlink(buffer_path)
 
-    meta_data = {'online_loop_step': online_loop_step}
+    meta_data = {'online_loop_step': online_loop_step, 'replay_buffer_saved': save_replay}
     if wandb_run_id is not None:
         meta_data['wandb_run_id'] = wandb_run_id
     with open(meta_path, 'w') as f:
@@ -222,7 +229,6 @@ def process_train_dataset(
     discount: float = 0.99,
 ) -> Dataset:
     """ Process training dataset """
-    from envs.robomimic_utils import is_robomimic_env
 
     if numpy_rng is not None:
         ds = Dataset.create(numpy_rng=numpy_rng, **ds)
@@ -281,6 +287,8 @@ def process_train_dataset(
 
 def get_q_bounds(env_name: str, discount: float) -> Tuple[float, float]:
     """Return (q_min, q_max) bounds for the environment."""
+    if env_name.startswith('libero-'):
+        return -1.0 / (1 - discount), 0.0
     from envs.robomimic_utils import is_robomimic_env
     from envs.env_utils import GYMNASIUM_ROBOTICS_ADROITHAND_ENVS
 
@@ -357,6 +365,15 @@ def setup_experiment_logging(
         save_dir = os.path.join(exp_root, os.path.basename(save_dir.rstrip("/")))
 
     wandb_run_id = None
+
+    if log_enabled and os.environ.get("OGPO_LOCAL_ONLY") == "1":
+        save_dir = os.path.join(save_dir, project, run_group, env_name, exp_name)
+        os.makedirs(save_dir, exist_ok=True)
+        with open(os.path.join(save_dir, "flags.json"), "w") as f:
+            json.dump(get_flag_dict(config), f)
+        return save_dir, LoggingHelper(
+            csv_loggers={prefix: CsvLogger(os.path.join(save_dir, f"{prefix}.csv")) for prefix in prefixes},
+            wandb_logger=None, log_enabled=True), None
 
     if log_enabled:
         # Reuse the wandb run ID from an existing checkpoint, if any.

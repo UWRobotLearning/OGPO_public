@@ -76,6 +76,20 @@ def _find_loss_value(info):
     return None
 
 
+def bc_selection_reason(success, evaluation_index, config):
+    """Return the requested selection rule matched by this ODE evaluation."""
+    maximum = config.get('bc_select_success_max')
+    if maximum is None:
+        return None
+    minimum = config.get('bc_select_success_min', 0.0)
+    if config.get('bc_select_first_above_max', False) and evaluation_index == 1 and success > maximum:
+        return 'first evaluation above maximum'
+    upper_ok = success <= maximum if config.get('bc_select_max_inclusive', False) else success < maximum
+    if minimum <= success and upper_ok:
+        return 'measured ODE success in requested interval'
+    return None
+
+
 def run_bc_training(
     agent: Any,
     train_dataset: Any,
@@ -210,6 +224,34 @@ def run_bc_training(
                     print(f"[EVAL-OneStep] step={i:6d} | success={one_step_success:.4f} | return={eval_info_one_step.get('return', 0.0):.4f}", flush=True)
                     logger.log(eval_info_one_step, "eval_one_step", step=log_step)
 
+                # Optional checkpoint selection for deliberately weak BC starts.
+                # This is opt-in and has no effect on ordinary BC/online runs.
+                selection_max = config.get('bc_select_success_max')
+                if selection_max is not None:
+                    import json
+                    from pathlib import Path
+                    selection_min = config.get('bc_select_success_min', 0.0)
+                    selected = Path(save_dir) / 'bc_selected'
+                    selection_reason = bc_selection_reason(ode_success, eval_step, config)
+                    if not (selected / 'selection.json').exists() and selection_reason:
+                        selected = Path(save_dir) / 'bc_selected'
+                        selected.mkdir(exist_ok=True)
+                        save_agent(agent, str(selected), log_step)
+                        (selected / 'selection.json').write_text(json.dumps({
+                            'bc_updates': i, 'ode_success': float(ode_success),
+                            'sde_success': float(sde_success), 'episodes_per_mode': eval_episodes,
+                            'criterion': selection_reason,
+                            'maximum_inclusive': config.get('bc_select_max_inclusive', False),
+                            'minimum': selection_min, 'maximum': selection_max,
+                            'note': 'Selection evaluation, not independent confirmation or a population-success bound.'
+                        }, indent=2))
+                        print(f'BC checkpoint selected at {i} updates: ODE={ode_success:.1%}, SDE={sde_success:.1%}', flush=True)
+                        if config.get('bc_select_stop', True):
+                            break
+                    if not (selected / 'selection.json').exists() and ode_success >= selection_max and config.get('bc_select_stop', True):
+                        raise RuntimeError('BC exceeded the selection ceiling before a qualifying checkpoint. '
+                                           'Rerun with an earlier/finer evaluation schedule; no RL was started.')
+
                 # clip_bc gates on ODE success by default; OGPO low_dim runs pass
                 # clip_bc_wrt="SDE" to preserve their legacy SDE-based gating.
                 use_sde = clip_bc_wrt.upper() == "SDE" and sde_actor_fn is not None
@@ -230,6 +272,13 @@ def run_bc_training(
                 log_memory("bc", step=log_step, logger=logger)
     finally:
         pass
+
+    if config.get('bc_select_success_max') is not None:
+        from pathlib import Path
+        if not (Path(save_dir) / 'bc_selected' / 'selection.json').exists():
+            if config.get('bc_select_stop', True):
+                raise RuntimeError('No BC checkpoint met the requested success interval; no RL was started.')
+            print('BC budget completed without a checkpoint in the requested success interval.', flush=True)
 
     log_memory("bc_end", step=log_step, logger=logger)
 

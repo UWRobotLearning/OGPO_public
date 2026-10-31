@@ -108,3 +108,7 @@ plan.md
 
 exp/
 checkpoints/
+.venv-pi05/
+
+# Runtime-generated code and caches are not experiment sources.
+unsloth_compiled_cache/

@@ -46,6 +46,9 @@ ROBOMIMIC_PROMPTS = {
 
 
 def _prompt_for_env(env_name: str) -> str:
+    if env_name.startswith("libero-"):
+        from envs.libero_utils import task_prompt
+        return task_prompt(env_name)
     task = env_name.split("-")[0]
     if task not in ROBOMIMIC_PROMPTS:
         raise KeyError(
@@ -440,7 +443,7 @@ class GemmaEmbedder(nn.Module):
             jnp.float32,
         )
         # Gemma scales embeddings by sqrt(hidden).
-        return emb[token_ids] * jnp.sqrt(self.hidden).astype(jnp.float32)
+        return emb[token_ids] * jnp.sqrt(self.hidden).astype(emb.dtype)
 
 
 def preprocess_images(images, target_size=224):
@@ -679,6 +682,7 @@ def load_paligemma_encoder(
     encoder_device: int | None = None,
     tokenizer_path: str | None = None,
     prompt_max_len: int = 64,
+    encoder_dtype: str = "float32",
 ):
     """Load PaliGemma SigLIP + Gemma LM and return a frozen VL encode function.
 
@@ -694,7 +698,16 @@ def load_paligemma_encoder(
     prompt = _prompt_for_env(env_name)
     print(f"[PaliGemma] Task prompt for '{env_name}': {prompt!r}")
 
+    if encoder_dtype not in ('float32', 'bfloat16'):
+        raise ValueError(f'Unsupported frozen encoder precision: {encoder_dtype}')
+    compute_dtype = jnp.dtype(encoder_dtype)
     img_params, llm_params = _load_paligemma_params(checkpoint_path)
+    # Cast on the host before device_put: avoid allocating full float32 weights
+    # on the GPU when a co-located reward worker is resident.
+    img_params, llm_params = jax.tree.map(
+        lambda x: np.asarray(x).astype(compute_dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+        (img_params, llm_params))
+    print(f'[PaliGemma] Frozen weights and transformer compute: {encoder_dtype}')
 
     # Tokenize the (fixed) prompt once on host.
     tokenizer = _load_paligemma_tokenizer(tokenizer_path)
@@ -726,7 +739,7 @@ def load_paligemma_encoder(
         posemb="learn",
         pool_type="none",
         scan=True,
-        dtype_mm="float32",
+        dtype_mm=encoder_dtype,
     )
     embedder = GemmaEmbedder(vocab=GEMMA_CONFIG["vocab"], hidden=GEMMA_CONFIG["hidden"])
     trunk = GemmaTrunk(
@@ -757,8 +770,8 @@ def load_paligemma_encoder(
         )
 
         seq = jnp.concatenate([img_tokens, text_emb], axis=1)  # (B*ncams, 256+T, 2048)
-        seq = trunk.apply(trunk_p, seq)
-        return seq.mean(axis=1)  # mean-pool image+text -> (B*ncams, 2048)
+        seq = trunk.apply(trunk_p, seq.astype(compute_dtype))
+        return seq.astype(jnp.float32).mean(axis=1)  # mean-pool image+text -> (B*ncams, 2048)
 
     dummy_img = jax.device_put(jnp.zeros((1, target_size, target_size, 3)), enc_device)
     try:
@@ -799,4 +812,6 @@ def load_paligemma_encoder(
             encoded = encoded[0]
         return encoded
 
+    encode_fn.encoder_dtype = encoder_dtype
+    encode_fn.parameter_dtypes = sorted({str(x.dtype) for x in jax.tree.leaves((img_params, llm_params))})
     return encode_fn

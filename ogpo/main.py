@@ -109,10 +109,44 @@ def _pre_encode_dataset(dataset, encode_fn, batch_size=512, agent_config=None):
     new_obs = np.empty((len(obs), encoded_dim), dtype=np.float32)
     new_next = np.empty((len(next_obs), encoded_dim), dtype=np.float32)
 
-    for i in range(0, n, batch_size):
-        e = min(i + batch_size, n)
-        new_obs[i:e] = np.asarray(encode_fn(obs[i:e], imgs[i:e]))
-        new_next[i:e] = np.asarray(encode_fn(next_obs[i:e], next_imgs[i:e]))
+    if os.environ.get("OGPO_FEATURE_CACHE") and os.environ.get("OGPO_LIBERO_SPEC"):
+        import json, time
+        from pathlib import Path
+        from envs.libero_utils import spec
+        cfg = spec()
+        cache = Path(os.environ["OGPO_FEATURE_CACHE"])
+        progress = cache.with_suffix(".json")
+        identity = {"demo_file": cfg["demo_file"], "encoder_checkpoint": cfg["encoder_checkpoint"],
+                    "prompt": cfg["prompt"], "shape": [n, encoded_dim],
+                    "preprocessing": "two_cameras_rotate180_224_bilinear_proprio8_v1",
+                    "encoder_dtype": getattr(encode_fn, "encoder_dtype", "float32")}
+        start = 0
+        if cache.exists() and progress.exists():
+            saved = json.loads(progress.read_text())
+            if {"encoder_dtype": "float32", **saved["identity"]} != identity:
+                raise ValueError("Feature cache provenance mismatch")
+            new_obs = np.lib.format.open_memmap(cache, mode="r+")
+            start = saved["completed"]
+        else:
+            new_obs = np.lib.format.open_memmap(cache, mode="w+", dtype=np.float32, shape=(n,encoded_dim))
+        started = time.perf_counter()
+        for i in range(start, n, batch_size):
+            e = min(i + batch_size, n)
+            new_obs[i:e] = np.asarray(encode_fn(obs[i:e], imgs[i:e]))
+            if e % 100 == 0 or e == n:
+                new_obs.flush()
+                progress.write_text(json.dumps({"identity": identity, "completed": e,
+                    "seconds_this_session": time.perf_counter()-started, "session_start": start}))
+                print(f"Frozen feature cache {e}/{n}", flush=True)
+        next_indices = np.minimum(np.arange(n)+1,n-1)
+        terminal = np.flatnonzero(dataset['terminals'])
+        next_indices[terminal] = terminal
+        new_next[:] = new_obs[next_indices]
+    else:
+        for i in range(0, n, batch_size):
+            e = min(i + batch_size, n)
+            new_obs[i:e] = np.asarray(encode_fn(obs[i:e], imgs[i:e]))
+            new_next[i:e] = np.asarray(encode_fn(next_obs[i:e], next_imgs[i:e]))
 
     dataset._dict['observations'] = new_obs
     dataset._dict['next_observations'] = new_next
@@ -257,11 +291,12 @@ def main():
             state_proj_dim=agent_config.get('vit_state_proj_dim', 0),
             encoder_device=encoder_device,
             tokenizer_path=tokenizer_path,
+            encoder_dtype=agent_config.get("encoder_dtype", "float32"),
         )
 
         if 'images' in train_dataset._dict:
             # Small batch for PaliGemma (SigLIP is large; 512 causes OOM)
-            _pre_encode_dataset(train_dataset, encode_fn, batch_size=32, agent_config=agent_config)
+            _pre_encode_dataset(train_dataset, encode_fn, batch_size=int(os.environ.get("OGPO_ENCODER_BATCH_SIZE", "32")), agent_config=agent_config)
             print(f"  Pre-encoded {train_dataset.size} observations. "
                   f"New obs dim: {train_dataset['observations'].shape[-1]}")
 
@@ -365,6 +400,17 @@ def main():
     except Exception as e:
         print(f"Could not load checkpoint: {e}")
         resumed_buffer = None
+
+    # Restore the complete BC state (including noise modules and critic), then
+    # let the existing online runner reset optimizers as in BC -> RL training.
+    restore_bc_path = checkpoint_config.get('restore_bc_path')
+    if not is_resumed and restore_bc_path:
+        from ogpo.agents.modules.flax_utils import restore_agent_with_file
+        agent = restore_agent_with_file(agent, restore_bc_path)
+        print(f'Restored complete BC checkpoint from {restore_bc_path}', flush=True)
+        if checkpoint_config.get('reseed_restored_rng', False):
+            agent = agent.replace(rng=jax.random.PRNGKey(seed))
+            print(f'Reseeded restored RL agent RNG: {seed}', flush=True)
 
     # Restore pre-trained weights
     if not is_resumed:
@@ -476,6 +522,21 @@ def main():
             mesh=mesh,
         )
 
+    # A separately restored BC checkpoint needs a step-zero ODE baseline too.
+    if restore_bc_path and not is_resumed and not bc_only:
+        from ogpo.runners.bc_runner import _wrap_eval_for_frozen_encoder
+        ode_fn = getattr(agent, 'compute_flow_actions_corrected', agent.compute_flow_actions)
+        if encode_fn is not None:
+            ode_fn = _wrap_eval_for_frozen_encoder(ode_fn, encode_fn,
+                actor_uses_state=agent_config.get('_original_actor_obs', 'state') == 'state',
+                use_full_state=agent_config.get('use_state', 'proprio') == 'full')
+        baseline_info = _run_evaluation(agent, eval_env, eval_envs,
+            _build_eval_flags(n_eval_envs, eval_config['eval_episodes'], discount, run_name, env_name),
+            action_dim, ode_fn, log_step, eval_config['eval_episodes'], 0,
+            eval_config['video_frame_skip'], run_name, plot=False)
+        logger.log(baseline_info, 'eval', step=log_step)
+        print(f"[EVAL ODE] step={log_step} | success={baseline_info.get('success', 0):.4f} | restored BC baseline", flush=True)
+
     # Final BC evaluation (SDE) for OGPO
     if (algo_name == "ogpo") and (not bc_only):
         print("\nEvaluating with Stochastic Flow (SDE)...")
@@ -486,11 +547,14 @@ def main():
         # else apply raises ScopeParamShapeError.
         _actor_uses_state = agent_config.get('_original_actor_obs', 'state') == 'state'
         _use_full_state = agent_config.get('use_state', 'proprio') == 'full'
-        sde_actor_fn = None
+        # Match the online SDE evaluation sampler for restored BC baselines.
+        sde_base_fn = (agent.sample_actions_BON if restore_bc_path and best_of_n > 1
+                       and hasattr(agent, 'sample_actions_BON') else agent.sample_actions)
+        sde_actor_fn = sde_base_fn if restore_bc_path else None
         if encode_fn is not None:
             from ogpo.runners.online_rl_runner import _wrap_actor_for_frozen_encoder
             sde_actor_fn = _wrap_actor_for_frozen_encoder(
-                agent.sample_actions, encode_fn,
+                sde_base_fn, encode_fn,
                 actor_uses_state=_actor_uses_state, use_full_state=_use_full_state)
         eval_info = _run_evaluation(
             agent,

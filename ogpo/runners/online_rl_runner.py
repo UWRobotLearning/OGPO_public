@@ -223,7 +223,9 @@ def _q_warmup_collect(
         trajectory_buffer.append(transition)
 
         if done:
-            is_success = float(info.get('success', 0.0))
+            # Learned-reward environments supply their own success-buffer label;
+            # simulator success remains available only for evaluation/metrics.
+            is_success = float(info.get('training_success', info.get('success', 0.0)))
             score = is_success if is_success != 0 else 1e-9
             if mc_regression:
                 G = 0.0
@@ -583,7 +585,7 @@ def run_online_rl(
                 pass
 
         if done:
-            is_success = float(info.get('success', 0.0))
+            is_success = float(info.get('training_success', info.get('success', 0.0)))
             score = is_success if is_success != 0 else 1e-9
 
             # MC returns via a backward pass over the trajectory

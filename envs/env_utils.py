@@ -108,7 +108,12 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5, rew_
     Returns (env, eval_env, train_dataset, val_dataset).
     """
 
-    if 'singletask' in env_name:
+    if env_name.startswith('libero-'):
+        from envs.libero_utils import LiberoEnv, get_dataset
+        env = EpisodeMonitor(LiberoEnv(evaluation=False))
+        eval_env = EpisodeMonitor(LiberoEnv(evaluation=True))
+        train_dataset, val_dataset = get_dataset(), None
+    elif 'singletask' in env_name:
         # OGBench.
         env, train_dataset, val_dataset = ogbench.make_env_and_datasets(env_name)
         eval_env = ogbench.make_env_and_datasets(env_name, env_only=True)
