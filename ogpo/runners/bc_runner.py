@@ -90,6 +90,17 @@ def bc_selection_reason(success, evaluation_index, config):
     return None
 
 
+def prefer_positive_bc(success, previous=None):
+    """Keep the first 0<ODE<.5 checkpoint, otherwise the lowest positive ODE."""
+    if not 0 < success <= 1:
+        return False
+    if previous is None:
+        return True
+    if 0 < previous < .5:
+        return False
+    return success < previous
+
+
 def run_bc_training(
     agent: Any,
     train_dataset: Any,
@@ -226,6 +237,25 @@ def run_bc_training(
 
                 # Optional checkpoint selection for deliberately weak BC starts.
                 # This is opt-in and has no effect on ordinary BC/online runs.
+                if config.get('bc_select_policy') == 'positive_below_half':
+                    import json
+                    from pathlib import Path
+                    selected = Path(save_dir) / 'bc_selected'
+                    metadata = selected / 'selection.json'
+                    previous = json.loads(metadata.read_text()) if metadata.exists() else None
+                    if prefer_positive_bc(ode_success, previous['ode_success'] if previous else None):
+                        selected.mkdir(exist_ok=True)
+                        save_agent(agent, str(selected), log_step)
+                        metadata.write_text(json.dumps({
+                            'bc_updates': i, 'ode_success': float(ode_success),
+                            'sde_success': float(sde_success), 'episodes_per_mode': eval_episodes,
+                            'criterion': ('first checkpoint with 0 < ODE success < 50%'
+                                          if ode_success < .5 else 'lowest positive ODE success fallback'),
+                            'selection_policy': 'positive_below_half',
+                            'note': 'Selection evaluation; not an independent confirmation.'
+                        }, indent=2))
+                        print(f'BC candidate saved at {i}: ODE={ode_success:.1%}', flush=True)
+
                 selection_max = config.get('bc_select_success_max')
                 if selection_max is not None:
                     import json

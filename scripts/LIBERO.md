@@ -223,3 +223,11 @@ The shared saver retains rolling agent/optimizer state and metadata, recording
 The non-LIBERO saver default remains backward compatible unless this environment
 setting is supplied. Replay still lives in RAM during training. These weight-only
 checkpoints are not full replay resumes; evaluation data and logs remain intact.
+
+## LIBERO-GOAL task07 (2026-11-03)
+
+One seed100 per reward, 100k physical RL steps, one environment, shared fresh BC5k on 50 demos with evaluations every500. Frozen BF16 pi05_libero encoder and original OGPO flow MLP. Specs use `bc_checkpoint_selection: "final"`: the reusable launcher requires final ODE/SDE evaluations and restores the completed BC checkpoint regardless of success, recording its hash and measured rates. BC precedes both reward queues; sparse GPU0 and colocated Robometer GPU1. Replay snapshots disabled.
+
+Task07 restarted with 25 demos at user request after the 50-demo BC completed; both dependent 50-demo RL runs were stopped. New `libero_goal_task07_25demos_*` specs use the first 25 trajectories in numerical demo-ID order and a fresh feature cache. The reusable dataset loader now enforces `num_demonstrations` (previously all demos were loaded). BC remains5k/eval500; final checkpoint initializes one sparse and one Robometer seed for100k physical steps.
+
+Task07 selection correction: `agent.bc_select_policy=positive_below_half` preserves the first evaluated checkpoint with0<ODE<.5. Until one qualifies, it maintains the lowest positive ODE checkpoint as fallback; zero never qualifies. Full BC5k/eval500 completes before RL resolves the saved selection. Only the selected and rolling weights are retained. This replaces final-step and fixed2500 selection for the current campaign.

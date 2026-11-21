@@ -48,6 +48,31 @@ def resolve_bc_selection(cfg):
     """Resolve an immutable selected BC checkpoint after its producer completes."""
     import hashlib
     source = json.loads(Path(cfg['bc_selection_spec']).read_text())
+    if cfg.get('bc_checkpoint_selection') == 'final':
+        import csv
+        candidates = list(Path(source['output_dir']).glob('logs/**/flags.json'))
+        if len(candidates) != 1:
+            raise RuntimeError('No unique completed BC log directory')
+        log_dir = candidates[0].parent
+        updates = source['overrides']['training.bc_pi_steps']
+        rates = {}
+        for mode, filename in [('ode', 'eval.csv'), ('sde', 'eval_sde.csv')]:
+            with (log_dir / filename).open() as stream:
+                rows = list(csv.DictReader(stream))
+            final = [row for row in rows if int(float(row['step'])) == updates]
+            if len(final) != 1:
+                raise RuntimeError('Final BC evaluation is missing or ambiguous')
+            rates[mode + '_success'] = float(final[0]['success'])
+        ceiling = cfg.get('bc_ode_success_ceiling')
+        if ceiling is not None and rates['ode_success'] >= ceiling:
+            raise RuntimeError(f"Final BC ODE success {rates['ode_success']:.1%} must be below {ceiling:.1%}")
+        checkpoint = log_dir / 'params_latest.pkl'
+        selection = dict(bc_updates=updates, **rates,
+                         criterion='final BC checkpoint regardless of success rate')
+        selection.update(checkpoint=str(checkpoint), sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest())
+        cfg['bc_source'] = selection
+        cfg.setdefault('overrides', {})['checkpoint.restore_bc_path'] = str(checkpoint)
+        return cfg
     matches = list(Path(source['output_dir']).glob('logs/**/bc_selected/selection.json'))
     if len(matches) != 1:
         raise RuntimeError('No unique qualifying BC checkpoint; refusing to launch RL')

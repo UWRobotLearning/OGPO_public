@@ -180,6 +180,11 @@ def get_dataset():
         if prompt.strip().lower() != cfg["prompt"].strip().lower():
             raise ValueError("Demonstration task prompt mismatch")
         demos = sorted(source["data"], key=lambda x: int(x.split("_")[-1]))
+        count = cfg.get("num_demonstrations", len(demos))
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= len(demos):
+            raise ValueError(f"num_demonstrations must be between 1 and {len(demos)}")
+        demos = demos[:count]
+        print(f"Selected LIBERO demonstrations: {demos}", flush=True)
         for name in demos:
             demo = source["data"][name]
             state = np.concatenate([demo["obs/ee_pos"][:], demo["obs/ee_ori"][:],
