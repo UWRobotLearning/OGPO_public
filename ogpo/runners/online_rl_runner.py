@@ -177,7 +177,7 @@ def _learned_reward_q_lag(replay_buffer, reward_model, batch_size, horizon_lengt
     try:
         for name, params in versions:
             generator.state = copy.deepcopy(saved_state)
-            replay_buffer.reward_fn = (lambda p: lambda o, a, r: reward_model.reward_with(p, o, a, r))(params)
+            replay_buffer.reward_fn = reward_model.relabeler(params)
             batch = replay_buffer.sample_sequence(batch_size, sequence_length=horizon_length, discount=discount)
             losses[name] = float(loss_fn(batch))
     finally:
@@ -430,6 +430,7 @@ def run_online_rl(
     has_images = 'images' in example_batch
 
     needs_offline_data = offline_ratio > 0.0
+    demo_dataset = train_dataset  # the WGAN reward copies its demo rows below, then this is dropped
     if not needs_offline_data:
         train_dataset = None
         import gc; gc.collect()
@@ -477,6 +478,23 @@ def run_online_rl(
         svm.save(save_dir)
         print(f'[SVM] Activated: {svm.gradient_steps} discriminator updates every '
               f'{svm.update_every} physical steps; replay rewards are relabeled at sampling.', flush=True)
+    wgan = None
+    if env_cfg.get('reward') == 'wgan':
+        if (is_resumed or offline_ratio or mc_regression or q_warmup_steps or bc_refine_steps
+                or has_images or encode_fn is None or algo_name != 'ogpo'):
+            raise ValueError('WGAN reward supports fresh, pure-online OGPO with frozen pre-encoded features only')
+        from ogpo.wgan_reward import WGANReward
+        wgan = WGANReward(example_batch['observations'].shape[-1], seed, demo_dataset,
+                          **env_cfg.get('wgan', {}))
+        from ogpo.svm_logging import TrainingEpisodes
+        episode_log = TrainingEpisodes(save_dir, window=20)
+        replay_buffer.reward_fn = wgan
+        wgan.save(save_dir)
+        print(f'[WGAN] Activated: {wgan.gradient_steps} critic update(s) every {wgan.update_every} physical '
+              f'step(s), demos {len(wgan.demo_x)} rows / {len(wgan.demo_sf)} success frames, success-frame term '
+              f'{"on" if wgan.success_frame else "off"}; replay rewards are relabeled at sampling.', flush=True)
+    learned_reward = svm if svm is not None else wgan
+    demo_dataset = None
 
     episode_counter = 0
     raw_ob, _ = env.reset(seed=seed + 10000)
@@ -669,7 +687,7 @@ def run_online_rl(
                     trajectory_buffer[t_idx]['mc_returns'] = G
 
             for t in trajectory_buffer:
-                if use_success_buffer or svm is not None:
+                if use_success_buffer or learned_reward is not None:
                     t['is_success'] = is_success
                     t['score'] = score
                 replay_buffer.add_transition(t)
@@ -706,6 +724,24 @@ def run_online_rl(
             svm.save(save_dir)
             if svm.ready and svm.snapshot_every and svm.updates_done % svm.snapshot_every == 0:
                 svm.snapshot(save_dir, i)
+
+        # WGAN reward: one (or gradient_steps) critic update every update_every physical steps, as
+        # the stack does per environment step. Diagnostics, the CSV row and snapshots run every
+        # log_every updates, so lag k = k * log_every updates.
+        if wgan is not None and i % wgan.update_every == 0:
+            info = wgan.update(replay_buffer)
+            if wgan.log_due():
+                diagnostics = dict.fromkeys(wgan.diagnostic_keys(), float('nan'))
+                diagnostics.update(wgan.drift(replay_buffer))
+                if i > start_training and hasattr(agent, 'critic_network'):
+                    key = jax.random.PRNGKey(i)
+                    diagnostics.update(_learned_reward_q_lag(
+                        replay_buffer, wgan, batch_size, horizon_length, discount,
+                        lambda b: _critic_eval(agent, b, key)[1]['td_loss']))
+                logger.log({**info, **diagnostics, 'episode': episode_counter}, 'wgan', step=log_step)
+                wgan.save(save_dir)
+                if wgan.snapshot_every and wgan.updates_done % wgan.snapshot_every == 0:
+                    wgan.snapshot(save_dir, i)
 
         is_warmup = has_phases and (i < bc_refine_steps or i < q_warmup_end)
         utd_ratio = utd_warmup if is_warmup else max(eff_utd_q, eff_utd_pi)
@@ -843,6 +879,6 @@ def run_online_rl(
 
     save_agent(agent, save_dir, log_step)
     print(f"Online RL training complete. Final step: {log_step}")
-    if svm is not None:
-        svm.save(save_dir)
+    if learned_reward is not None:
+        learned_reward.save(save_dir)
     return agent, log_step, eval_info, replay_buffer

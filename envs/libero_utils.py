@@ -36,7 +36,7 @@ class LiberoEnv(gym.Env):
         self.evaluation = evaluation
         self.episode = 0
         self.cfg = cfg
-        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer', 'svm'):
+        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer', 'svm', 'wgan'):
             raise ValueError('Unknown LIBERO reward')
         self.reward_client = None
         self.reward_history = []
@@ -139,8 +139,8 @@ class LiberoEnv(gym.Env):
         success = result["terminated"]
         # Original OGPO's sparse Robomimic convention, recorded in spec.
         reward = float(result["sparse"]) - 1.0
-        if self.cfg.get('reward') == 'svm':
-            # Store the paper's 0/1 outcome. Dense shaping happens at replay sampling.
+        if self.cfg.get('reward') in ('svm', 'wgan'):
+            # Store the 0/1 outcome. The learned reward is applied at replay sampling.
             reward = float(result['sparse'])
         observation = self.convert(result)
         info = {"success": float(success), "sparse_reward": float(result['sparse']),

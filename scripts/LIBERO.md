@@ -308,3 +308,29 @@ Recording defaults to literal seed0. The historical campaign starts at100; use
 process term, not the terminal simulator reward. Every seed saves all25 projected
 trajectories on its first held-out episode's background, with that state ID and
 classifier readiness/update count recorded in the manifest.
+
+## MPAIL2-style WGAN reward (`reward: "wgan"`)
+
+`ogpo/wgan_reward.py` ports the MPAIL2 stack's reward (sfaddabs on `tyler/libero`) to OGPO:
+a WGAN-GP critic f(s, s') on the frozen 4104D features, standardised by the demo
+statistics ([512, 512] SiLU + LayerNorm, no output bias, Adam 3e-4, GP coeff 100 at
+target gradient 1, one update per physical step).
+
+- Positives: demo transitions, plus the learner's success-episode transitions at
+  `success_positive_frac` 0.5 once their replay share passes `success_positive_gate`
+  (0.05), linear over `success_positive_ramp` (0.05).
+- Negatives: replay transitions with success episodes excluded.
+- Success-frame term (`success_frame: true`, coeff 1, its own GP): transitions into a
+  success frame (each demo's final frame; the pool's success terminals) against replay
+  minus success-frame rows.
+- RL reward, relabeled at every replay sample:
+  `outcome_weight * outcome + scale * clip(f - expert_level, ±clip)`, where expert_level
+  is a 0.99 EMA of f on the demo positives. Defaults scale 0.05, clip 20 and
+  outcome_weight 0 (pure IRL) give Q bounds of ±100 at γ 0.99.
+
+Settings live in the spec's `wgan` object. `wgan.csv` logs the margins, GP, expert level
+and the shared learned-reward diagnostics every `log_every` (1000) updates. The
+diagnostics are `drift_*_lag{k}` (reward in force vs k intervals ago, on a replay probe)
+and `qlag_*` (critic TD loss on one batch relabeled under each version; ratio < 1 means
+Q fits the older reward better). Versioned critic snapshots go to `wgan_snapshots/`.
+SVM logs the same diagnostics to `svm.csv` and its snapshots to `svm_snapshots/`.

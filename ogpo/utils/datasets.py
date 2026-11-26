@@ -169,7 +169,11 @@ class Dataset(FrozenDict):
         # discounting. Use each physical observation/action, not the chunk start.
         reward_fn = getattr(self, 'reward_fn', None)
         if reward_fn is not None:
-            rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq)
+            # (s, s') rewards (WGAN) also read the next observations; others keep the 3-arg call.
+            if getattr(reward_fn, 'needs_next_observations', False):
+                rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq, next_obs_seq)
+            else:
+                rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq)
         masks_seq       = self['masks'][seq_idxs]             # (B, T)
         terminals_seq   = self['terminals'][seq_idxs]         # (B, T)
 
