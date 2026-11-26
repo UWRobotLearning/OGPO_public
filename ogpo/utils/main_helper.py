@@ -288,6 +288,12 @@ def process_train_dataset(
 def get_q_bounds(env_name: str, discount: float) -> Tuple[float, float]:
     """Return (q_min, q_max) bounds for the environment."""
     if env_name.startswith('libero-'):
+        from envs.libero_utils import spec
+        cfg = spec()
+        if cfg.get('reward') == 'svm':
+            svm = cfg.get('svm', {})
+            bound = svm.get('scale', .05) * svm.get('clip', 20.)
+            return -bound / (1 - discount), (1 + bound) / (1 - discount)
         return -1.0 / (1 - discount), 0.0
     from envs.robomimic_utils import is_robomimic_env
     from envs.env_utils import GYMNASIUM_ROBOTICS_ADROITHAND_ENVS

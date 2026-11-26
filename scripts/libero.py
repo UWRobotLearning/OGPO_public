@@ -208,7 +208,8 @@ def main():
             print('RESET', {k:(v.shape,str(v.dtype)) for k,v in obs.items()},info,flush=True)
             for _ in range(3):
                 obs,r,t,tr,info=env.step([0,0,0,0,0,0,-1])
-                assert r == -1 and not t and not tr
+                expected = 0 if cfg.get("reward") == "svm" else -1
+                assert r == expected and not t and not tr
             print('SIMULATOR SMOKE PASSED',flush=True)
         finally:
             env.close()

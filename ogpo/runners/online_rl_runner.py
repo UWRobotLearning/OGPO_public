@@ -89,20 +89,30 @@ def _build_eval_flags(n_eval_envs, eval_episodes, discount, run_name, env_name):
 
 def _run_evaluation(agent, eval_env, eval_envs, eval_flags, action_dim,
                     actor_fn, log_step, eval_episodes, video_episodes,
-                    video_frame_skip, run_name, plot, encode_fn=None):
-    if eval_flags is None:
-        eval_info, _, _ = evaluate(
-            agent=agent, env=eval_env, global_step=log_step,
-            action_dim=action_dim, num_eval_episodes=eval_episodes,
-            num_video_episodes=video_episodes, video_frame_skip=video_frame_skip,
-            actor_fn=actor_fn, env_name=run_name, plot=plot, encode_fn=encode_fn,
-        )
-    else:
-        eval_info = evaluate_parallel(
-            eval_envs, agent, eval_flags, action_dim, log_step,
-            actor_fn=actor_fn, plot=plot, encode_fn=encode_fn,
-        )
-    return eval_info
+                    video_frame_skip, run_name, plot, encode_fn=None, observer=None):
+    try:
+        if eval_flags is None:
+            eval_info, _, _ = evaluate(
+                agent=agent, env=eval_env, global_step=log_step,
+                action_dim=action_dim, num_eval_episodes=eval_episodes,
+                num_video_episodes=0 if observer is not None else video_episodes, video_frame_skip=video_frame_skip,
+                actor_fn=actor_fn, env_name=run_name, plot=plot, encode_fn=encode_fn,
+                observer=observer,
+            )
+        else:
+            if observer is not None:
+                raise ValueError('SVM artifact logging requires the single-environment evaluation path')
+            eval_info = evaluate_parallel(
+                eval_envs, agent, eval_flags, action_dim, log_step,
+                actor_fn=actor_fn, plot=plot, encode_fn=encode_fn,
+            )
+        if observer is not None:
+            observer.finish()
+        return eval_info
+    finally:
+        if observer is not None:
+            observer.close()
+
 
 def _reshape_for_utd(batch, utd_ratio, batch_size):
     return jax.tree.map(lambda x: x.reshape((utd_ratio, batch_size) + x.shape[1:]), batch)
@@ -407,6 +417,27 @@ def run_online_rl(
     if p_aug is not None:
         replay_buffer.p_aug = p_aug
 
+    svm = None
+    episode_log = None
+    # Gymnasium wrappers do not forward arbitrary attributes (e.g. cfg).
+    base_env = getattr(env, 'unwrapped', env)
+    env_cfg = getattr(base_env, 'cfg', {})
+    if env_name.startswith('libero-') and not env_cfg:
+        raise ValueError('LIBERO environment configuration is missing after unwrapping')
+    if env_cfg.get('reward') == 'svm':
+        if (is_resumed or offline_ratio or mc_regression or q_warmup_steps or bc_refine_steps
+                or has_images or encode_fn is None or algo_name != 'ogpo' or n_eval_envs != 1):
+            raise ValueError('SVM supports fresh, pure-online OGPO with frozen pre-encoded features and one evaluation environment only')
+        from ogpo.success_visitation import SuccessVisitation
+        svm = SuccessVisitation(example_batch['observations'].shape[-1], action_dim, seed,
+                                **env_cfg.get('svm', {}))
+        from ogpo.svm_logging import TrainingEpisodes
+        episode_log = TrainingEpisodes(save_dir, window=20)
+        replay_buffer.reward_fn = svm.reward
+        svm.save(save_dir)
+        print(f'[SVM] Activated: {svm.gradient_steps} discriminator updates every '
+              f'{svm.update_every} physical steps; replay rewards are relabeled at sampling.', flush=True)
+
     episode_counter = 0
     raw_ob, _ = env.reset(seed=seed + 10000)
     ob, ob_images, ob_full_state = _split_obs(raw_ob)
@@ -587,6 +618,8 @@ def run_online_rl(
         if done:
             is_success = float(info.get('training_success', info.get('success', 0.0)))
             score = is_success if is_success != 0 else 1e-9
+            if episode_log is not None:
+                episode_log.finish(i, info.get('success', False))
 
             # MC returns via a backward pass over the trajectory
             if mc_regression:
@@ -596,7 +629,7 @@ def run_online_rl(
                     trajectory_buffer[t_idx]['mc_returns'] = G
 
             for t in trajectory_buffer:
-                if use_success_buffer:
+                if use_success_buffer or svm is not None:
                     t['is_success'] = is_success
                     t['score'] = score
                 replay_buffer.add_transition(t)
@@ -613,68 +646,83 @@ def run_online_rl(
             ob_images = next_ob_images
             ob_full_state = next_ob_full_state
 
-        if i < start_training:
-            continue
+        # Paper Appendix D, Table 5: K updates every T physical environment steps.
+        # Only completed episodes are in replay, including during RL warm-up.
+        if svm is not None and i % svm.update_every == 0:
+            metrics = svm.update(replay_buffer)
+            metrics['episode'] = episode_counter
+            logger.log(metrics, 'svm', step=log_step)
+            svm.save(save_dir)
 
         is_warmup = has_phases and (i < bc_refine_steps or i < q_warmup_end)
         utd_ratio = utd_warmup if is_warmup else max(eff_utd_q, eff_utd_pi)
 
-        if replay_buffer.size < batch_size * utd_ratio * horizon_length:
-            continue
-
-        if needs_offline_data:
-            batch = _sample_mixed_batch(replay_buffer, train_dataset, batch_size, utd_ratio,
-                                        horizon_length, discount, offline_ratio)
-        else:
-            batch = _sample_online_batch(replay_buffer, batch_size, utd_ratio, horizon_length, discount)
-
-        # Sample success buffer at utd_ratio (= max(utd_q, utd_pi)) so batch_update can slice per phase
-        batch_success = None
-        success_flag = False
-        if use_success_buffer:
-            batch_success, success_flag = _sample_success_batch(replay_buffer, success_buffer_batch_size,
-                                                                utd_ratio, horizon_length, discount)
-
-        if has_phases and i < bc_refine_steps:
-            if batch_success is None:
-                batch_success = batch
-            agent, update_info["online_agent"] = agent.batch_bc_refine_update(_maybe_shard(batch_success))
-        elif has_phases and i < q_warmup_end:
-            agent, update_info["online_agent"] = agent.batch_q_warmup_update(_maybe_shard(batch))
-            if batch_success is not None:
-                agent, update_info["online_agent"] = agent.batch_q_warmup_update(_maybe_shard(batch_success))
-        else:
-            if batch_success is None:
-                batch_success = batch
-            if split_utd:
-                batch_joint = jax.tree.map(lambda x: x[:eff_utd_pi], batch)
-                bs_joint = jax.tree.map(lambda x: x[:eff_utd_pi], batch_success)
-                agent, update_info["online_agent"] = agent.batch_update(
-                    _maybe_shard(batch_joint), _maybe_shard(bs_joint), success_flag)
-                batch_extra = jax.tree.map(lambda x: x[eff_utd_pi:eff_utd_q], batch)
-                agent, critic_info = agent.batch_critic_only_update(_maybe_shard(batch_extra))
-                update_info["online_agent"].update(critic_info)
+        if i >= start_training and replay_buffer.size >= batch_size * utd_ratio * horizon_length:
+            if needs_offline_data:
+                batch = _sample_mixed_batch(replay_buffer, train_dataset, batch_size, utd_ratio,
+                                            horizon_length, discount, offline_ratio)
             else:
-                agent, update_info["online_agent"] = agent.batch_update(
-                    _maybe_shard(batch), _maybe_shard(batch_success), success_flag)
+                batch = _sample_online_batch(replay_buffer, batch_size, utd_ratio, horizon_length, discount)
 
-            if eff_utd_v_extra > 0:
-                v_batch = _sample_online_batch(replay_buffer, batch_size, eff_utd_v_extra,
-                                               horizon_length, discount)
-                agent, v_info = agent.batch_v_only_update(_maybe_shard(v_batch))
-                update_info["online_agent"].update(v_info)
+            # Sample success buffer at utd_ratio (= max(utd_q, utd_pi)) so batch_update can slice per phase
+            batch_success = None
+            success_flag = False
+            if use_success_buffer:
+                batch_success, success_flag = _sample_success_batch(replay_buffer, success_buffer_batch_size,
+                                                                    utd_ratio, horizon_length, discount)
 
-        if force_jax_sync:
-            jax.block_until_ready(agent)
+            if has_phases and i < bc_refine_steps:
+                if batch_success is None:
+                    batch_success = batch
+                agent, update_info["online_agent"] = agent.batch_bc_refine_update(_maybe_shard(batch_success))
+            elif has_phases and i < q_warmup_end:
+                agent, update_info["online_agent"] = agent.batch_q_warmup_update(_maybe_shard(batch))
+                if batch_success is not None:
+                    agent, update_info["online_agent"] = agent.batch_q_warmup_update(_maybe_shard(batch_success))
+            else:
+                if batch_success is None:
+                    batch_success = batch
+                if split_utd:
+                    batch_joint = jax.tree.map(lambda x: x[:eff_utd_pi], batch)
+                    bs_joint = jax.tree.map(lambda x: x[:eff_utd_pi], batch_success)
+                    agent, update_info["online_agent"] = agent.batch_update(
+                        _maybe_shard(batch_joint), _maybe_shard(bs_joint), success_flag)
+                    batch_extra = jax.tree.map(lambda x: x[eff_utd_pi:eff_utd_q], batch)
+                    agent, critic_info = agent.batch_critic_only_update(_maybe_shard(batch_extra))
+                    update_info["online_agent"].update(critic_info)
+                else:
+                    agent, update_info["online_agent"] = agent.batch_update(
+                        _maybe_shard(batch), _maybe_shard(batch_success), success_flag)
 
-        if i % log_interval == 0 and update_info:
-            for key, info_dict in update_info.items():
-                logger.log(info_dict, key, step=log_step)
-            update_info = {}
+                if eff_utd_v_extra > 0:
+                    v_batch = _sample_online_batch(replay_buffer, batch_size, eff_utd_v_extra,
+                                                   horizon_length, discount)
+                    agent, v_info = agent.batch_v_only_update(_maybe_shard(v_batch))
+                    update_info["online_agent"].update(v_info)
 
-        if i >= eval_start and (i == online_steps or (eval_interval > 0 and i % eval_interval == 0)):
+            if force_jax_sync:
+                jax.block_until_ready(agent)
+
+            if i % log_interval == 0 and update_info:
+                for key, info_dict in update_info.items():
+                    logger.log(info_dict, key, step=log_step)
+                update_info = {}
+
+        if (svm is not None or i >= eval_start) and (i == online_steps or (eval_interval > 0 and i % eval_interval == 0)):
             eval_step += 1
             gc.collect()
+
+            def artifacts(mode):
+                if svm is None:
+                    return None
+                from pathlib import Path
+                from ogpo.svm_logging import EvaluationArtifacts
+                options = env_cfg.get('eval_logging', {})
+                if not options.get('enabled', True):
+                    return None
+                return EvaluationArtifacts(Path(env_cfg['output_dir'])/'eval_artifacts', i, mode, seed,
+                    svm, encode_fn, record_seed=options.get('record_seed', 0),
+                    record_episodes=options.get('record_episodes', 4), fps=20)
 
             ode_actor_fn = getattr(agent, 'compute_flow_actions_corrected', agent.compute_flow_actions)
             if encode_fn is not None:
@@ -686,7 +734,7 @@ def run_online_rl(
                 agent, eval_env, eval_envs, eval_flags, action_dim,
                 ode_actor_fn, log_step, eval_episodes, video_episodes,
                 video_frame_skip, run_name, plot=(eval_step % 2 == 0) and plot_q_vs_mc,
-                encode_fn=encode_fn,
+                encode_fn=encode_fn, observer=artifacts('ODE'),
             )
             rb_success_pct = 100.0 * replay_buffer._traj_success_mask[:replay_buffer.size].sum() / max(replay_buffer.size, 1)
             print(f"[EVAL ODE] step={i} | success={float(eval_info.get('success', 0.0)):.4f} | rb_success={rb_success_pct:.1f}% ({replay_buffer.size} total)")
@@ -702,7 +750,7 @@ def run_online_rl(
                     agent, eval_env, eval_envs, eval_flags, action_dim,
                     sde_actor_fn, log_step, eval_episodes, 0,
                     video_frame_skip, run_name, plot=False,
-                    encode_fn=encode_fn,
+                    encode_fn=encode_fn, observer=artifacts('SDE'),
                 )
                 print(f"[EVAL SDE] step={i} | success={float(eval_info_sde.get('success', 0.0)):.4f}")
                 try:
@@ -742,4 +790,6 @@ def run_online_rl(
 
     save_agent(agent, save_dir, log_step)
     print(f"Online RL training complete. Final step: {log_step}")
+    if svm is not None:
+        svm.save(save_dir)
     return agent, log_step, eval_info, replay_buffer

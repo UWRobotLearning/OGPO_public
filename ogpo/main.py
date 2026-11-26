@@ -354,6 +354,10 @@ def main():
               f"{agent_config['batch_size'] // num_mesh_devices} samples/device")
 
     prefixes = ["eval", "env", "offline_agent", "memory"]
+    if env_name.startswith('libero-'):
+        from envs.libero_utils import spec
+        if spec().get('reward') == 'svm':
+            prefixes.append('svm')
     online_steps = train_config["online_steps"]
     bc_only = train_config["bc_only"]
     if online_steps > 0 and not bc_only:

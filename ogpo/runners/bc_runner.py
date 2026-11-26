@@ -101,6 +101,17 @@ def prefer_positive_bc(success, previous=None):
     return success < previous
 
 
+def prefer_interval_bc(success, previous=None, minimum=.25, maximum=.5):
+    """First checkpoint in [minimum, maximum], otherwise the lowest positive rate."""
+    if not 0 < success <= 1:
+        return False
+    if previous is None:
+        return True
+    if minimum <= previous <= maximum:
+        return False  # Keep the earliest qualifying checkpoint.
+    return minimum <= success <= maximum or success < previous
+
+
 def run_bc_training(
     agent: Any,
     train_dataset: Any,
@@ -237,27 +248,38 @@ def run_bc_training(
 
                 # Optional checkpoint selection for deliberately weak BC starts.
                 # This is opt-in and has no effect on ordinary BC/online runs.
-                if config.get('bc_select_policy') == 'positive_below_half':
+                policy = config.get('bc_select_policy')
+                if policy in ('positive_below_half', 'interval_or_smallest_positive'):
                     import json
                     from pathlib import Path
                     selected = Path(save_dir) / 'bc_selected'
                     metadata = selected / 'selection.json'
                     previous = json.loads(metadata.read_text()) if metadata.exists() else None
-                    if prefer_positive_bc(ode_success, previous['ode_success'] if previous else None):
+                    previous_rate = previous['ode_success'] if previous else None
+                    minimum = config.get('bc_select_success_min', .25)
+                    maximum = config.get('bc_select_success_max', .5)
+                    prefer = (prefer_interval_bc(ode_success, previous_rate, minimum, maximum)
+                              if policy == 'interval_or_smallest_positive'
+                              else prefer_positive_bc(ode_success, previous_rate))
+                    if prefer:
                         selected.mkdir(exist_ok=True)
                         save_agent(agent, str(selected), log_step)
                         metadata.write_text(json.dumps({
                             'bc_updates': i, 'ode_success': float(ode_success),
                             'sde_success': float(sde_success), 'episodes_per_mode': eval_episodes,
-                            'criterion': ('first checkpoint with 0 < ODE success < 50%'
-                                          if ode_success < .5 else 'lowest positive ODE success fallback'),
-                            'selection_policy': 'positive_below_half',
+                            'criterion': (('first checkpoint in requested ODE interval'
+                                           if minimum <= ode_success <= maximum else 'lowest positive ODE success fallback')
+                                          if policy == 'interval_or_smallest_positive' else
+                                          ('first checkpoint with 0 < ODE success < 50%'
+                                           if ode_success < .5 else 'lowest positive ODE success fallback')),
+                            'selection_policy': policy,
+                            'minimum': minimum, 'maximum': maximum,
                             'note': 'Selection evaluation; not an independent confirmation.'
                         }, indent=2))
                         print(f'BC candidate saved at {i}: ODE={ode_success:.1%}', flush=True)
 
                 selection_max = config.get('bc_select_success_max')
-                if selection_max is not None:
+                if selection_max is not None and policy != 'interval_or_smallest_positive':
                     import json
                     from pathlib import Path
                     selection_min = config.get('bc_select_success_min', 0.0)
@@ -306,8 +328,8 @@ def run_bc_training(
     if config.get('bc_select_success_max') is not None:
         from pathlib import Path
         if not (Path(save_dir) / 'bc_selected' / 'selection.json').exists():
-            if config.get('bc_select_stop', True):
-                raise RuntimeError('No BC checkpoint met the requested success interval; no RL was started.')
+            if config.get('bc_select_stop', True) or config.get('bc_select_policy') == 'interval_or_smallest_positive':
+                raise RuntimeError('No positive BC checkpoint was selected; no RL was started.')
             print('BC budget completed without a checkpoint in the requested success interval.', flush=True)
 
     log_memory("bc_end", step=log_step, logger=logger)

@@ -42,6 +42,13 @@ class RewardTests(unittest.TestCase):
         env=self.env(reward='sparse_minus_one')
         self.assertEqual(env.step(np.zeros(7))[1],0)
         self.assertEqual(env.reward_client.calls,[])
+    def test_svm_stores_outcome_and_does_not_call_robometer(self):
+        env=self.env(reward='svm')
+        self.assertEqual(env.step(np.zeros(7))[1],1)
+        self.assertEqual(env.reward_client.calls,[])
+        env.receive=lambda:dict(sparse=0,terminated=False,truncated=False)
+        self.assertEqual(env.step(np.zeros(7))[1],0)
+
     def test_invalid_model_output_is_fatal(self):
         env=self.env();env.reward_client=Client((np.nan,.5))
         with self.assertRaises(ValueError):env.step(np.zeros(7))

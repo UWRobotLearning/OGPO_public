@@ -165,6 +165,11 @@ class Dataset(FrozenDict):
         next_obs_seq    = self['next_observations'][seq_idxs] # (B, T, obs_dim)
         actions_seq     = self['actions'][seq_idxs]           # (B, T, act_dim)
         rewards_seq     = self['rewards'][seq_idxs]           # (B, T)
+        # SVM relabels raw outcome rewards with the CURRENT discriminator before
+        # discounting. Use each physical observation/action, not the chunk start.
+        reward_fn = getattr(self, 'reward_fn', None)
+        if reward_fn is not None:
+            rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq)
         masks_seq       = self['masks'][seq_idxs]             # (B, T)
         terminals_seq   = self['terminals'][seq_idxs]         # (B, T)
 

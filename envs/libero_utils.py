@@ -36,7 +36,7 @@ class LiberoEnv(gym.Env):
         self.evaluation = evaluation
         self.episode = 0
         self.cfg = cfg
-        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer'):
+        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer', 'svm'):
             raise ValueError('Unknown LIBERO reward')
         self.reward_client = None
         self.reward_history = []
@@ -50,7 +50,8 @@ class LiberoEnv(gym.Env):
         worker_cfg = dict(suite=cfg["suite"], task_id=cfg["task_id"],
             seed=cfg["seed"] + (10000 if evaluation else 0),
             train_init_states=25, eval_unique_states=25, eval_episodes=25,
-            settle_steps=10, horizon=cfg.get("horizon", 600))
+            settle_steps=10, horizon=cfg.get("horizon", 600),
+            capture_trajectory=evaluation and cfg.get("reward") == "svm")
         code = ("import json,sys; from multiprocessing.connection import Connection; "
                 "from experiments.reward_audit.envs import _worker,prepare_libero_paths; "
                 "cfg=json.loads(sys.argv[2]); prepare_libero_paths(sys.argv[3],sys.argv[4]); "
@@ -84,6 +85,7 @@ class LiberoEnv(gym.Env):
     def convert(self, result):
         obs = result["obs"]
         self.last_image = obs["agentview_image"]
+        self.last_telemetry = result.get("telemetry", {})
         return {"state": obs["state"], "image": np.concatenate(
             [obs["agentview_image"], obs["robot0_eye_in_hand_image"]], axis=-1)}
 
@@ -96,7 +98,7 @@ class LiberoEnv(gym.Env):
         result = self.receive()
         observation = self.convert(result)
         self.reward_history = [self.last_image.copy()]
-        return observation, {"init_state_id": result["init_state_id"]}
+        return observation, {"init_state_id": result["init_state_id"], **self.last_telemetry}
 
     def learned_reward(self):
         """Same frozen Robometer worker/decoder as policy-learning experiments.
@@ -137,8 +139,12 @@ class LiberoEnv(gym.Env):
         success = result["terminated"]
         # Original OGPO's sparse Robomimic convention, recorded in spec.
         reward = float(result["sparse"]) - 1.0
+        if self.cfg.get('reward') == 'svm':
+            # Store the paper's 0/1 outcome. Dense shaping happens at replay sampling.
+            reward = float(result['sparse'])
         observation = self.convert(result)
-        info = {"success": float(success), "sparse_reward": float(result['sparse'])}
+        info = {"success": float(success), "sparse_reward": float(result['sparse']),
+                **getattr(self, "last_telemetry", {})}
         if not self.evaluation and self.cfg.get('reward') == 'robometer':
             reward, progress, probability = self.learned_reward()
             info.update(robometer_progress=progress, robometer_success=probability,

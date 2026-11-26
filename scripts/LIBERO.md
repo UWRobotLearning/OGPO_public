@@ -231,3 +231,80 @@ One seed100 per reward, 100k physical RL steps, one environment, shared fresh BC
 Task07 restarted with 25 demos at user request after the 50-demo BC completed; both dependent 50-demo RL runs were stopped. New `libero_goal_task07_25demos_*` specs use the first 25 trajectories in numerical demo-ID order and a fresh feature cache. The reusable dataset loader now enforces `num_demonstrations` (previously all demos were loaded). BC remains5k/eval500; final checkpoint initializes one sparse and one Robometer seed for100k physical steps.
 
 Task07 selection correction: `agent.bc_select_policy=positive_below_half` preserves the first evaluated checkpoint with0<ODE<.5. Until one qualifies, it maintains the lowest positive ODE checkpoint as fallback; zero never qualifies. Full BC5k/eval500 completes before RL resolves the saved selection. Only the selected and rolling weights are retained. This replaces final-step and fixed2500 selection for the current campaign.
+
+## Success visitation matching on the OGPO MLP (2026-11-22)
+
+The parent `scripts/run_success_visitation.py` first trains a fresh task02 BC
+head on the first30 demonstrations in numerical demo-ID order, for5000 optimizer
+updates. Every500 updates it evaluates25 episodes each for ODE and SDE. ODE
+selects the first checkpoint in inclusive[25%,50%]; if none qualifies, it retains
+the smallest strictly positive rate across all ten checkpoints. All-zero results
+block RL. BC early stopping is disabled, so all5000 updates complete even if an
+earlier checkpoint qualifies. Selection is not an independent confirmation.
+
+The selected complete BC state initializes fresh SVM RL seed100 for100k physical
+steps. Its path, hash and selection metrics are recorded. This new30-demo start
+differs from the reused historical sparse curves'50-demo BC-2000 start. Those
+curves provide context, not a matched-initialization ablation. No demonstration
+samples are added to the discriminator or online RL replay.
+
+Set `reward: "svm"` in a LIBERO spec to enable `ogpo/success_visitation.py`.
+Its small three-hidden-layer256 MLP sees the4104D frozen observation plus the7D
+physical action, and uses balanced binary cross entropy over whole successful
+versus failed training episodes. Adam1e-4, batch64,32 updates per1000 physical
+steps; lambda.05, clipping20. These parameters live in the spec's `svm` object.
+A single stationary classifier pools transitions over time. No WGAN penalty,
+learned image encoder, or expert-versus-policy discrimination is introduced.
+
+Replay retains raw0/1 outcomes and rescoring occurs before sequence discounting
+at every sample. The existing20k warm-up contributes initial classifier data and
+counts inside the100k budget. Until both classes exist, process reward is zero.
+Only completed training episodes are labeled; evaluation rollouts are excluded.
+Q bounds expand to[-100,200] at gamma.99. The historical sparse baseline used
+-1/0 outcomes, so the comparison changes the outcome offset too; with variable
+termination this is a material caveat, not a harmless constant shift.
+
+Fresh, pure-online OGPO with frozen pre-encoded features is supported. Mixed
+offline RL, phased Q warm-up, stored MC targets, and replay resumes are rejected.
+The rolling discriminator file includes its optimizer; absent replay and RNG
+state, it is not an exact resume checkpoint. `svm.csv` logs balanced training
+accuracy, class counts, logits, loss, and skipped one-class updates (not held-out
+accuracy). The launch monitor refreshes the atlas comparison JSON during a run.
+
+The parent atlas's `success-visitation.html` documents the objective, input, MPAIL
+comparison, baseline plots, launch status, and explicit deviations from the paper.
+
+### November 23 correction: completed SVM-labeled runs were inactive
+
+The runner originally checked cfg on EpisodeMonitor rather than the unwrapped
+LiberoEnv, silently skipping SVM initialization. Seeds100–104 have no classifier
+logs/checkpoints and are unshaped0/1 sparse runs, not valid SVM experiments. Their
+logs/specs are retained. The parent atlas `svm-audit.json` records the evidence.
+
+The corrected runner reads the unwrapped configuration, saves an initial
+discriminator state, prints its activation, and updates every1000 physical
+steps before another RL batch. Sampled transitions are always scored
+with current discriminator parameters before discounted sequence returns. New
+specs retain `svm.update_every: 1000` and32 gradient updates per trigger,
+following paper Appendix D, Table5.
+Tests now use EpisodeMonitor and3-step episodes to verify the actual activation
+path and periodic update count, independently of episode boundaries, including
+warm-up and one-class skips.
+
+### Evaluation videos, reward overlays, and rolling training success
+
+`ogpo/svm_logging.py` provides `TrainingEpisodes` (completed-episode-only CSV,
+rolling window20) and `EvaluationArtifacts` (read-only classifier reward scoring,
+calibrated EEF paths, single-image overlays, NPZ data, and streamed MP4s).
+`evaluate(..., observer=...)` observes the same25 scored episodes; four of them
+are recorded per sampler for `eval_logging.record_seed` only. No extra episodes
+are collected. ODE/SDE labels are explicit at the runner call sites. Evaluation
+runs at10k physical-step boundaries even before the20k policy-update warm-up ends.
+The discriminator still uses32 updates every1000 physical steps; evaluation
+neither updates it nor inserts held-out states into replay.
+
+Recording defaults to literal seed0. The historical campaign starts at100; use
+`--record-seed 100` explicitly to record that first campaign seed instead. Overlay colors are the learned
+process term, not the terminal simulator reward. Every seed saves all25 projected
+trajectories on its first held-out episode's background, with that state ID and
+classifier readiness/update count recorded in the manifest.

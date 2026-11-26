@@ -226,7 +226,7 @@ def evaluate(
     num_eval_episodes=50, num_video_episodes=0, video_frame_skip=3,
     eval_temperature=0, eval_gaussian=None,
     action_shape=None, observation_shape=None, action_dim=None,
-    actor_fn=None, env_name='', plot=False, encode_fn=None,
+    actor_fn=None, env_name='', plot=False, encode_fn=None, observer=None,
 ):
     if actor_fn is None:
         suffix = "SDE"
@@ -277,6 +277,8 @@ def evaluate(
         # Seed each episode distinctly for diverse, reproducible resets.
         raw_observation, info = env.reset(seed=global_step + i)
         observation, obs_images, obs_full_state = _split_obs(raw_observation)
+        if observer is not None:
+            observer.start_episode(i,raw_observation,info,env.render())
 
         done = False
         step = 0
@@ -322,7 +324,12 @@ def evaluate(
             if eval_gaussian is not None:
                 action = eval_rng.normal(loc=action, scale=eval_gaussian)
 
-            raw_next_observation, reward, terminated, truncated, info = env.step(np.clip(action, -1, 1))
+            executed_action = np.clip(action, -1, 1)
+            if observer is not None:
+                observer.before_step(raw_observation,executed_action)
+            raw_next_observation, reward, terminated, truncated, info = env.step(executed_action)
+            if observer is not None:
+                observer.after_step(reward,info,env.render())
             next_observation, next_obs_images, next_obs_full_state = _split_obs(raw_next_observation)
             rewards.append(float(reward))
             done = terminated or truncated
@@ -341,10 +348,13 @@ def evaluate(
                 info=info,
             )
             add_to(traj, transition)
+            raw_observation = raw_next_observation
             observation = next_observation
             obs_images = next_obs_images
             obs_full_state = next_obs_full_state
 
+        if observer is not None:
+            observer.end_episode(info.get('success', False))
         mc_returns = discounted_returns_from_prefix(rewards, decision_indices, discount=0.99)
         time_series_data.append({
             'q_preds': q_preds_at_decisions,
