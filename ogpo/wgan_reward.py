@@ -52,8 +52,17 @@ def _gradient_penalty(f, pos, neg, key, target):
     return jnp.mean((norms - target) ** 2), norms.mean()
 
 
+def _standardise(obs, next_obs, mean, std):
+    return jnp.concatenate([(obs - mean) / std, (next_obs - mean) / std], -1)
+
+
 @partial(jax.jit, static_argnames=('use_sf',))
-def _update(state, batch, key, gp_coeff, gp_target, sf_coeff, use_sf):
+def _update(state, raw, mean, std, key, gp_coeff, gp_target, sf_coeff, use_sf):
+    """raw holds UNstandardised (obs, next_obs) rows; standardising on device keeps the
+    host to plain gathers (it dominated the per-step cost on the host)."""
+    batch = {k: _standardise(raw[k + '_o'], raw[k + '_n'], mean, std)
+             for k in (('pos', 'neg', 'sf_pos', 'sf_neg') if use_sf else ('pos', 'neg'))}
+    batch['pos_is_demo'] = raw['pos_is_demo']
     def loss_fn(params):
         f = lambda x: state.apply_fn({'params': params}, x)
         k1, k2 = jax.random.split(key)
@@ -77,8 +86,8 @@ def _update(state, batch, key, gp_coeff, gp_target, sf_coeff, use_sf):
 
 
 @partial(jax.jit, static_argnames=('apply_fn',))
-def _shape(params, level, apply_fn, x, outcomes, outcome_weight, scale, clip):
-    f = apply_fn({'params': params}, x)
+def _shape(params, level, apply_fn, obs, next_obs, mean, std, outcomes, outcome_weight, scale, clip):
+    f = apply_fn({'params': params}, _standardise(obs, next_obs, mean, std))
     return outcome_weight * outcomes + scale * jnp.clip(f - level, -clip, clip)
 
 
@@ -116,9 +125,9 @@ class WGANReward(LearnedRewardDiagnostics):
         d_next = np.asarray(demo['next_observations'], np.float32)
         if d_obs.ndim != 2 or d_obs.shape[-1] != observation_dim or d_next.shape != d_obs.shape:
             raise ValueError(f'WGAN reward needs encoded demo features of dim {observation_dim}')
-        self.mean = d_obs.mean(0)
-        self.std = np.maximum(d_obs.std(0), 1e-3).astype(np.float32)
-        self.demo_x = self._inputs(d_obs, d_next)
+        self.mean = jnp.asarray(d_obs.mean(0))
+        self.std = jnp.asarray(np.maximum(d_obs.std(0), 1e-3).astype(np.float32))
+        self.demo_obs, self.demo_next = d_obs, d_next
         # Transitions INTO each demo's final (success) frame. OGPO's frozen-feature demos set the
         # terminal row's next observation to itself (main.py: next_indices[terminal] = terminal;
         # the HDF5 has no post-final frame), so the row INTO the final frame is the one before it.
@@ -137,12 +146,9 @@ class WGANReward(LearnedRewardDiagnostics):
         self._steps_since_log, self._last_info = 0, {}
         self._init_diagnostics(seed, snapshot_every, drift_lags, probe_size)
 
-    # ---- data -----------------------------------------------------------------------------
-    def _inputs(self, obs, next_obs):
-        return np.concatenate([(obs - self.mean) / self.std, (next_obs - self.mean) / self.std], -1).astype(np.float32)
-
+    # ---- data (host does raw gathers only; standardisation happens on device) ------------------
     def _replay_rows(self, replay, idx):
-        return self._inputs(replay['observations'][idx], replay['next_observations'][idx])
+        return replay['observations'][idx], replay['next_observations'][idx]
 
     def success_positive_frac_now(self, replay):
         if self.sp_frac <= 0 or replay.size == 0:
@@ -162,11 +168,14 @@ class WGANReward(LearnedRewardDiagnostics):
         frac = self.success_positive_frac_now(replay)
         succ_idx = np.flatnonzero(succ)
         n_succ = int(round(frac * B)) if len(succ_idx) else 0
-        demo_pick = self.rng.integers(0, len(self.demo_x), B - n_succ)
-        pos = [self.demo_x[demo_pick]]
+        demo_pick = self.rng.integers(0, len(self.demo_obs), B - n_succ)
+        pos_o, pos_n = [self.demo_obs[demo_pick]], [self.demo_next[demo_pick]]
         if n_succ:
-            pos.append(self._replay_rows(replay, self.rng.choice(succ_idx, n_succ)))
-        batch = {'pos': np.concatenate(pos), 'neg': self._replay_rows(replay, self.rng.choice(non_succ, B)),
+            o, nx = self._replay_rows(replay, self.rng.choice(succ_idx, n_succ))
+            pos_o.append(o)
+            pos_n.append(nx)
+        neg_o, neg_n = self._replay_rows(replay, self.rng.choice(non_succ, B))
+        batch = {'pos_o': np.concatenate(pos_o), 'pos_n': np.concatenate(pos_n), 'neg_o': neg_o, 'neg_n': neg_n,
                  'pos_is_demo': np.concatenate([np.ones(B - n_succ, np.float32), np.zeros(n_succ, np.float32)])}
         stats = {'success_positive_frac_eff': frac, 'pool_success_share': float(succ.mean()),
                  'pool_success_frames': float(sf_rows.sum())}
@@ -175,11 +184,14 @@ class WGANReward(LearnedRewardDiagnostics):
             replay_sf = np.flatnonzero(sf_rows)
             pick = self.rng.integers(0, len(self.demo_sf) + len(replay_sf), B)
             from_demo = pick < len(self.demo_sf)
-            sf_pos = np.empty((B, self.demo_x.shape[-1]), np.float32)
-            sf_pos[from_demo] = self.demo_x[self.demo_sf[pick[from_demo]]]
+            sf_o = np.empty((B, self.demo_obs.shape[-1]), np.float32)
+            sf_n = np.empty_like(sf_o)
+            di = self.demo_sf[pick[from_demo]]
+            sf_o[from_demo], sf_n[from_demo] = self.demo_obs[di], self.demo_next[di]
             if (~from_demo).any():
-                sf_pos[~from_demo] = self._replay_rows(replay, replay_sf[pick[~from_demo] - len(self.demo_sf)])
-            batch.update(sf_pos=sf_pos, sf_neg=self._replay_rows(replay, self.rng.choice(sf_neg, B)))
+                sf_o[~from_demo], sf_n[~from_demo] = self._replay_rows(replay, replay_sf[pick[~from_demo] - len(self.demo_sf)])
+            batch['sf_pos_o'], batch['sf_pos_n'] = sf_o, sf_n
+            batch['sf_neg_o'], batch['sf_neg_n'] = self._replay_rows(replay, self.rng.choice(sf_neg, B))
             stats['sf_pos_demo_share'] = float(from_demo.mean())
         return batch, stats
 
@@ -192,8 +204,8 @@ class WGANReward(LearnedRewardDiagnostics):
             if batch is None:
                 return {'skipped_no_negatives': 1.}
             self.key, sub = jax.random.split(self.key)
-            self.state, info = _update(self.state, batch, sub, self.gp_coeff, self.gp_target,
-                                       self.sf_coeff, self.success_frame)
+            self.state, info = _update(self.state, batch, self.mean, self.std, sub, self.gp_coeff,
+                                       self.gp_target, self.sf_coeff, self.success_frame)
             demo_mean = float(info['demo_mean'])
             self.level = demo_mean if self.level is None else self.level_ema * self.level + (1 - self.level_ema) * demo_mean
         self.ready = True
@@ -216,10 +228,10 @@ class WGANReward(LearnedRewardDiagnostics):
         outcomes = np.asarray(outcomes, np.float32)
         if params is None or self.scale == 0:
             return (self.outcome_weight * outcomes).astype(np.float32)
-        x = np.concatenate([(np.asarray(observations) - self.mean) / self.std,
-                            (np.asarray(next_observations) - self.mean) / self.std], -1).astype(np.float32)
-        return np.asarray(_shape(params['params'], params['level'], self.state.apply_fn, x, outcomes,
-                                 self.outcome_weight, self.scale, self.clip), np.float32)
+        return np.asarray(_shape(params['params'], params['level'], self.state.apply_fn,
+                                 np.asarray(observations, np.float32), np.asarray(next_observations, np.float32),
+                                 self.mean, self.std, outcomes, self.outcome_weight, self.scale, self.clip),
+                          np.float32)
 
     def __call__(self, observations, actions, outcomes, next_observations):
         return self.reward_with(self.reward_params() if self.ready else None,

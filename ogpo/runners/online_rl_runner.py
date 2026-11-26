@@ -491,7 +491,7 @@ def run_online_rl(
         replay_buffer.reward_fn = wgan
         wgan.save(save_dir)
         print(f'[WGAN] Activated: {wgan.gradient_steps} critic update(s) every {wgan.update_every} physical '
-              f'step(s), demos {len(wgan.demo_x)} rows / {len(wgan.demo_sf)} success frames, success-frame term '
+              f'step(s), demos {len(wgan.demo_obs)} rows / {len(wgan.demo_sf)} success frames, success-frame term '
               f'{"on" if wgan.success_frame else "off"}; replay rewards are relabeled at sampling.', flush=True)
     learned_reward = svm if svm is not None else wgan
     demo_dataset = None
@@ -535,7 +535,8 @@ def run_online_rl(
 
     needs_batch_bc = algo_name in ALGORITHMS_WITH_BATCH_BC
     has_phases = algo_name in ALGORITHMS_WITH_PHASES
-    needs_dual_eval = algo_name in ALGORITHMS_DUAL_EVAL
+    # Spec opt-out of the second (SDE best-of-N) evaluation pass; ODE stays.
+    needs_dual_eval = algo_name in ALGORITHMS_DUAL_EVAL and env_cfg.get('eval_sde', True)
     should_log_step_data = step_data_log_interval > 0
 
     log_step = start_step

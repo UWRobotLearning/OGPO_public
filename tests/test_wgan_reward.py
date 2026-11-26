@@ -71,15 +71,15 @@ def test_batch_excludes_success_rows_from_negatives_and_frames_from_sf_negatives
     rb = replay(successes=5, failures=5)
     w = WGANReward(3, 0, demos(), batch_size=64, success_positive_gate=0., success_positive_ramp=0.)
     batch, stats = w._batch(rb)
-    succ_x = w._replay_rows(rb, np.flatnonzero(rb._traj_success_mask[:rb.size]))
-    frame_x = w._replay_rows(rb, np.flatnonzero(rb._traj_success_mask[:rb.size] & (rb['terminals'][:rb.size] > 0)))
+    succ_x = rb['observations'][np.flatnonzero(rb._traj_success_mask[:rb.size])]
+    frame_x = rb['observations'][np.flatnonzero(rb._traj_success_mask[:rb.size] & (rb['terminals'][:rb.size] > 0))]
     is_in = lambda rows, pool: np.array([np.any(np.all(np.isclose(r, pool), -1)) for r in rows])
-    assert not is_in(batch['neg'], succ_x).any()                  # success_feedback exclusion
-    assert not is_in(batch['sf_neg'], frame_x).any()              # minus success-frame rows
-    assert is_in(batch['sf_neg'], succ_x).any()                   # but before the exclusion
+    assert not is_in(batch['neg_o'], succ_x).any()                  # success_feedback exclusion
+    assert not is_in(batch['sf_neg_o'], frame_x).any()              # minus success-frame rows
+    assert is_in(batch['sf_neg_o'], succ_x).any()                   # but before the exclusion
     assert batch['pos_is_demo'].sum() == 64 - 32 and stats['success_positive_frac_eff'] == .5
-    demo_frames = w.demo_x[w.demo_sf]
-    assert (is_in(batch['sf_pos'], demo_frames) | is_in(batch['sf_pos'], frame_x)).all()
+    demo_frames = w.demo_obs[w.demo_sf]
+    assert (is_in(batch['sf_pos_o'], demo_frames) | is_in(batch['sf_pos_o'], frame_x)).all()
     assert 0 < stats['sf_pos_demo_share'] < 1
 
 
