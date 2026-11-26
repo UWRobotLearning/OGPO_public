@@ -151,6 +151,46 @@ def _sample_mixed_batch(replay_buffer, train_dataset, batch_size, utd_ratio,
     return offline_batch if offline_batch is not None else online_batch
 
 
+@jax.jit
+def _critic_eval(agent, batch, key):
+    return agent.critic_loss(batch, agent.critic_network.params, key)
+
+
+def _learned_reward_q_lag(replay_buffer, reward_model, batch_size, horizon_length, discount,
+                          loss_fn):
+    """Critic TD loss on ONE replay batch, relabeled under the reward in force and under
+    the rewards from k reward-model updates earlier. A lagged reward fitting better
+    (ratio < 1) means Q still tracks an older reward. Replay sampling state and the
+    relabeling hook are restored, so training batches are unaffected."""
+    out = {'qlag_td_current': float('nan')}
+    out.update({f'qlag_{m}_lag{k}': float('nan') for k in reward_model.drift_lags for m in ('td', 'ratio')})
+    generator = getattr(replay_buffer.numpy_rng, 'bit_generator', None)
+    if (generator is None or not reward_model.history
+            or replay_buffer.size < batch_size + horizon_length):
+        return out
+    import copy
+    saved_state, saved_fn = copy.deepcopy(generator.state), replay_buffer.reward_fn
+    versions = [('current', reward_model.history[-1])]
+    versions += [(f'lag{k}', reward_model.lagged(k)) for k in reward_model.drift_lags
+                 if reward_model.lagged(k) is not None]
+    losses = {}
+    try:
+        for name, params in versions:
+            generator.state = copy.deepcopy(saved_state)
+            replay_buffer.reward_fn = (lambda p: lambda o, a, r: reward_model.reward_with(p, o, a, r))(params)
+            batch = replay_buffer.sample_sequence(batch_size, sequence_length=horizon_length, discount=discount)
+            losses[name] = float(loss_fn(batch))
+    finally:
+        replay_buffer.reward_fn = saved_fn
+        generator.state = saved_state
+    out['qlag_td_current'] = losses['current']
+    for name, value in losses.items():
+        if name != 'current':
+            out[f'qlag_td_{name}'] = value
+            out[f'qlag_ratio_{name}'] = value / losses['current'] if losses['current'] > 0 else float('nan')
+    return out
+
+
 def _sample_online_batch(replay_buffer, batch_size, utd_ratio, horizon_length, discount):
     """Sample a pure-online batch and reshape for UTD."""
     batch = replay_buffer.sample_sequence(
@@ -649,10 +689,23 @@ def run_online_rl(
         # Paper Appendix D, Table 5: K updates every T physical environment steps.
         # Only completed episodes are in replay, including during RL warm-up.
         if svm is not None and i % svm.update_every == 0:
+            # Lag diagnostics use the reward IN FORCE (the one the critic trained on since the
+            # last trigger), so they run before this update. Fixed columns: NaN until defined.
+            diagnostics = dict.fromkeys(svm.diagnostic_keys(), float('nan'))
+            if svm.ready:
+                diagnostics.update(svm.drift(replay_buffer))
+                if i > start_training and hasattr(agent, 'critic_network'):
+                    key = jax.random.PRNGKey(i)
+                    diagnostics.update(_learned_reward_q_lag(
+                        replay_buffer, svm, batch_size, horizon_length, discount,
+                        lambda b: _critic_eval(agent, b, key)[1]['td_loss']))
             metrics = svm.update(replay_buffer)
+            metrics.update(diagnostics)
             metrics['episode'] = episode_counter
             logger.log(metrics, 'svm', step=log_step)
             svm.save(save_dir)
+            if svm.ready and svm.snapshot_every and svm.updates_done % svm.snapshot_every == 0:
+                svm.snapshot(save_dir, i)
 
         is_warmup = has_phases and (i < bc_refine_steps or i < q_warmup_end)
         utd_ratio = utd_warmup if is_warmup else max(eff_utd_q, eff_utd_pi)
