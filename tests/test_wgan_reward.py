@@ -225,3 +225,18 @@ def test_demo_success_frames_use_the_transition_into_the_final_frame():
     np.testing.assert_array_equal(w.demo_sf, [2, 6])
     # Demos with real next observations keep the terminal rows.
     np.testing.assert_array_equal(WGANReward(3, 0, demos(n_demo=2, length=4)).demo_sf, [3, 7])
+
+
+def test_saturation_fraction_reports_a_too_small_clip():
+    rb = replay(failures=6)
+    tight = WGANReward(3, 0, demos(), batch_size=32, hidden_dims=(32,), gp_coeff=10., learning_rate=1e-3,
+                       success_frame=False, clip=1e-3, scale=1., log_every=1, drift_lags=(1,), probe_size=16)
+    wide = WGANReward(3, 0, demos(), batch_size=32, hidden_dims=(32,), gp_coeff=10., learning_rate=1e-3,
+                      success_frame=False, clip=1e6, scale=1., log_every=1, drift_lags=(1,), probe_size=16)
+    for w in (tight, wide):
+        for _ in range(30):
+            w.update(rb)
+            w.log_due()
+    assert tight.drift(rb)['reward_saturated_frac'] == 1.0
+    assert wide.drift(rb)['reward_saturated_frac'] == 0.0
+    assert set(wide.drift(rb)) <= set(wide.diagnostic_keys())

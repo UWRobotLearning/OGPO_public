@@ -325,8 +325,11 @@ target gradient 1, one update per physical step).
   minus success-frame rows.
 - RL reward, relabeled at every replay sample:
   `outcome_weight * outcome + scale * clip(f - expert_level, ±clip)`, where expert_level
-  is a 0.99 EMA of f on the demo positives. Defaults scale 0.05, clip 20 and
-  outcome_weight 0 (pure IRL) give Q bounds of ±100 at γ 0.99.
+  is a 0.99 EMA of f on the demo positives. Defaults scale 0.0025, clip 400 and
+  outcome_weight 0 (pure IRL) give Q bounds of ±100 at γ 0.99. The clip is in f units
+  and must sit outside the demo-learner gap: on task 2 the gap was ~137 by 1.6k steps,
+  so the first try (clip 20) put every policy transition at -1. `reward_saturated_frac`
+  in wgan.csv reports the share of replay at the clip.
 
 Settings live in the spec's `wgan` object. `wgan.csv` logs the margins, GP, expert level
 and the shared learned-reward diagnostics every `log_every` (1000) updates. The

@@ -15,6 +15,9 @@ GP = blended-point WGAN-GP: (||grad f(lerp(pos, neg, u))|| - gp_target)^2.
 
 The RL reward relabels replay at sampling (like SVM):
   r = outcome_weight * outcome + scale * clip(f(s, s') - expert_level, -clip, clip)
+The clip is in f units and must sit well outside the demo-learner gap, or every policy
+transition gets the same -scale*clip and the reward degenerates to "-1 unless demo-like"
+(first LIBERO run: gap ~137 at GP 100 against clip 20). reward_saturated_frac logs it.
 expert_level is an EMA (0.99) of f's mean on the demo rows of each positive batch
 (center_on_expert). Inputs are the frozen observation features, standardised by the
 demo statistics. Pure IRL by default (outcome_weight 0): success enters only through
@@ -96,7 +99,7 @@ class WGANReward(LearnedRewardDiagnostics):
     snapshot_prefix = 'wgan'
     needs_next_observations = True
 
-    def __init__(self, observation_dim, seed, demo, *, scale=.05, clip=20., outcome_weight=0.,
+    def __init__(self, observation_dim, seed, demo, *, scale=.0025, clip=400., outcome_weight=0.,
                  learning_rate=3e-4, batch_size=256, gradient_steps=1, update_every=1,
                  hidden_dims=(512, 512), gp_coeff=100., gp_target=1.,
                  success_frame=True, sf_coeff=1., success_positive_frac=.5,
@@ -240,6 +243,20 @@ class WGANReward(LearnedRewardDiagnostics):
     # ---- LearnedRewardDiagnostics interface -------------------------------------------------------
     def reward_params(self):
         return {'params': self.state.params, 'level': np.float32(self.level if self.level is not None else 0.)}
+
+    def diagnostic_keys(self):
+        return ['reward_saturated_frac', 'reward_probe_mean', 'reward_probe_std'] + super().diagnostic_keys()
+
+    def drift(self, replay):
+        out = super().drift(replay)
+        out.update(reward_saturated_frac=float('nan'), reward_probe_mean=float('nan'), reward_probe_std=float('nan'))
+        if self.history and replay.size >= 2 and self.scale > 0:
+            idx = self.probe_rng.integers(0, replay.size, size=min(self.probe_size, replay.size))
+            r = self.probe_rewards(self.history[-1], replay, idx)
+            bound = self.scale * self.clip
+            out.update(reward_saturated_frac=float(np.mean(np.abs(r) >= bound * (1 - 1e-6))),
+                       reward_probe_mean=float(r.mean()), reward_probe_std=float(r.std()))
+        return out
 
     def probe_rewards(self, params, replay, idx):
         return self.reward_with(params, replay['observations'][idx], None,

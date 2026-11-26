@@ -296,7 +296,7 @@ def get_q_bounds(env_name: str, discount: float) -> Tuple[float, float]:
             return -bound / (1 - discount), (1 + bound) / (1 - discount)
         if cfg.get('reward') == 'wgan':
             wgan = cfg.get('wgan', {})
-            bound = wgan.get('scale', .05) * wgan.get('clip', 20.)
+            bound = wgan.get('scale', .0025) * wgan.get('clip', 400.)
             return -bound / (1 - discount), (wgan.get('outcome_weight', 0.) + bound) / (1 - discount)
         return -1.0 / (1 - discount), 0.0
     from envs.robomimic_utils import is_robomimic_env
