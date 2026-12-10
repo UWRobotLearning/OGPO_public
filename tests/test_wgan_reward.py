@@ -6,6 +6,7 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from ogpo.wgan_reward import WGANReward, _gradient_penalty
 from ogpo.utils.datasets import ReplayBuffer
@@ -459,3 +460,46 @@ def test_throughput_pool_own_splits_only_the_learners_rows():
     import pytest
     with pytest.raises(ValueError):
         WGANReward(3, 0, demos_var(), throughput_term=True, tp_pool='nope')
+
+
+# ---- positive_mode 'uniform' with the throughput term (12-06) ------------------------------------
+def test_uniform_positives_draw_by_row_and_feed_the_throughput_split():
+    rb = replay_var([3, 5, 9, 12], failures=4)
+    gated = dict(success_positive_frac=.5, success_positive_gate=.99, success_positive_ramp=.5)
+    assert WGANReward(3, 0, demos_var([4, 6]), **gated).success_positive_frac_now(rb) == 0.
+    w = WGANReward(3, 0, demos_var([4, 6]), hidden_dims=(16,), positive_mode='uniform',
+                   **{**TP, **gated, 'tp_pool': 'own', 'batch_size': 256})
+    n_demo, n_succ = len(w.demo_obs), int(rb._traj_success_mask[:rb.size].sum())
+    shares = []
+    for _ in range(100):
+        batch, stats = w._batch(rb)
+        d = int(batch['pos_is_demo'].sum())
+        assert (batch['pos_is_demo'][:d] == 1).all() and (batch['pos_is_demo'][d:] == 0).all()
+        assert stats['success_positive_frac_eff'] == 1 - d / 256
+        shares.append(d / 256)
+        assert stats['tp_term_active'] == 1. and stats['tp_pos_demo_share'] == 0. and stats['tp_neg_demo_share'] == 0.
+        assert stats['tp_pos_len_mean'] < stats['tp_threshold_len'] <= stats['tp_neg_len_mean']
+    p = n_demo / (n_demo + n_succ)
+    assert abs(np.mean(shares) - p) < 5 * np.sqrt(p * (1 - p) / 25600)
+    for _ in range(3):
+        info = w.update(rb)
+    assert np.isfinite(info['tp_margin']) and np.isfinite(info['expert_level'])
+    with pytest.raises(ValueError, match='positive_mode'):
+        WGANReward(3, 0, demos_var([4, 6]), positive_mode='pooled')
+
+
+def test_uniform_level_is_the_mean_over_all_positives():
+    rb = replay_var([3, 5, 9, 12], failures=4)
+    w = WGANReward(3, 0, demos_var([4, 6]), batch_size=64, hidden_dims=(16,), positive_mode='uniform', level_ema=0.)
+    info = w.update(rb)
+    np.testing.assert_allclose(info['expert_level'], info['wgan_margin'] + info['neg_mean'], rtol=1e-5)
+
+
+def test_fixed_mode_draw_unchanged_by_the_uniform_option():
+    rb = replay_var([3, 5, 9, 12], failures=4)
+    kw = dict(batch_size=64, hidden_dims=(16,), success_positive_gate=0., success_positive_ramp=0.)
+    a, b = WGANReward(3, 0, demos_var([4, 6]), **kw), WGANReward(3, 0, demos_var([4, 6]), positive_mode='fixed', **kw)
+    for _ in range(3):
+        x, y = a._batch(rb)[0], b._batch(rb)[0]
+        for k in x:
+            np.testing.assert_array_equal(x[k], y[k])

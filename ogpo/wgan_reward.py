@@ -127,7 +127,14 @@ class WGANReward(LearnedRewardDiagnostics):
                  success_positive_gate=.05, success_positive_ramp=.05, level_ema=.99,
                  log_every=1000, snapshot_every=10, drift_lags=(1, 5, 10), probe_size=4096,
                  sf_negatives='replay', throughput_term=False, tp_coeff=1., tp_negatives='slow_successes',
-                 tp_pool='sampled'):
+                 tp_pool='sampled', positive_mode='fixed'):
+        # positive_mode 'fixed': demo rows, with own success-episode rows capped at success_positive_frac
+        # behind the gate/ramp; the level A reads the demo rows. 'uniform': one uniform draw by row over
+        # demo rows + the replay's success-episode rows (no frac / gate / ramp); A is the EMA of f's mean
+        # over ALL positives of the batch. Same rule as the 12-03 uniform build (OGPO_unipos).
+        if positive_mode not in ('fixed', 'uniform'):
+            raise ValueError(f"positive_mode must be 'fixed' or 'uniform', got {positive_mode!r}")
+        self.positive_mode = str(positive_mode)
         if tp_pool not in ('sampled', 'own'):
             raise ValueError("tp_pool must be 'sampled' or 'own'")
         self.tp_pool = str(tp_pool)
@@ -258,14 +265,23 @@ class WGANReward(LearnedRewardDiagnostics):
         if not len(non_succ):
             return None, {}
         B = self.batch_size
-        frac = self.success_positive_frac_now(replay)
         succ_idx = np.flatnonzero(succ)
-        n_succ = int(round(frac * B)) if len(succ_idx) else 0
-        demo_pick = self.rng.integers(0, len(self.demo_obs), B - n_succ)
-        pos_o, pos_n = [self.demo_obs[demo_pick]], [self.demo_next[demo_pick]]
         succ_pick = np.zeros(0, np.int64)
+        if self.positive_mode == 'uniform':
+            n_demo = len(self.demo_obs)
+            pick = self.rng.integers(0, n_demo + len(succ_idx), B)
+            demo_pick = pick[pick < n_demo]                    # demo rows first, as in the fixed draw
+            succ_pick = succ_idx[pick[pick >= n_demo] - n_demo]
+            n_succ = len(succ_pick)
+            frac = n_succ / B                                  # realised own-success share of the batch
+        else:
+            frac = self.success_positive_frac_now(replay)
+            n_succ = int(round(frac * B)) if len(succ_idx) else 0
+            demo_pick = self.rng.integers(0, len(self.demo_obs), B - n_succ)
+            if n_succ:
+                succ_pick = self.rng.choice(succ_idx, n_succ)
+        pos_o, pos_n = [self.demo_obs[demo_pick]], [self.demo_next[demo_pick]]
         if n_succ:
-            succ_pick = self.rng.choice(succ_idx, n_succ)
             o, nx = self._replay_rows(replay, succ_pick)
             pos_o.append(o)
             pos_n.append(nx)
@@ -319,7 +335,10 @@ class WGANReward(LearnedRewardDiagnostics):
             if self.success_frame and not use_sf:   # keep the CSV columns fixed (header = first row)
                 info = {**info, 'sf_margin': float('nan'), 'sf_gp_loss': float('nan'),
                         'sf_minus_demo': float('nan')}
-            demo_mean = float(info['demo_mean'])
+            if self.positive_mode == 'uniform':   # mean of f over all positives: (E_pos f - E_neg f) + E_neg f
+                demo_mean = float(info['wgan_margin']) + float(info['neg_mean'])
+            else:
+                demo_mean = float(info['demo_mean'])
             self.level = demo_mean if self.level is None else self.level_ema * self.level + (1 - self.level_ema) * demo_mean
         self.ready = True
         self._steps_since_log += 1
