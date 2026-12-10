@@ -86,11 +86,30 @@ def resolve_bc_selection(cfg):
     return cfg
 
 
+def start_memory_log(path, every=60.0, delay=120.0):
+    """Every `every` s append JAX allocator stats per visible GPU: live bytes, peak live bytes, pool limit."""
+    import threading
+    def loop():
+        time.sleep(delay)
+        import jax
+        while True:
+            row={'time':time.time()}
+            for device in jax.local_devices():
+                stats=device.memory_stats() or {}
+                row[str(device.id)]={k:stats.get(k) for k in ('bytes_in_use','peak_bytes_in_use','bytes_reserved','bytes_limit','largest_alloc_size')}
+            with open(path,'a') as stream:
+                stream.write(json.dumps(row)+'\n')
+            time.sleep(every)
+    threading.Thread(target=loop,daemon=True,name='gpu-memory-log').start()
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("mode", choices=["smoke", "benchmark", "memory-sanity", "run", "queue", "start"])
     parser.add_argument("--spec", required=True)
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--encoder-gpu", type=int, default=None,
+        help="Put the frozen encoder on this GPU; agent, reward model and rendering stay on --gpu")
     parser.add_argument("--next-spec", action="append", default=[])
     parser.add_argument("--after-spec", action="append", default=[], help="Wait for these runs to complete successfully")
     parser.add_argument("--queue-name", default=None)
@@ -108,6 +127,8 @@ def main():
                 raise RuntimeError(f'Queue still running: {old}')
         command=[sys.executable,'-u',__file__,'queue','--spec',args.spec,'--gpu',str(args.gpu)]
         command.extend(['--queue-name',queue_name])
+        if args.encoder_gpu is not None:
+            command.extend(['--encoder-gpu',str(args.encoder_gpu)])
         if args.watch_pid:
             command.extend(['--watch-pid',str(args.watch_pid)])
         for path in args.after_spec:
@@ -165,7 +186,7 @@ def main():
                     task.update(status='blocked', error=str(error))
                     status_file.write_text(json.dumps(state, indent=2))
                     raise
-            if cfg.get('reward') == 'robometer':
+            if cfg.get('reward') in ('robometer', 'irlhf'):
                 # Co-location is opt-in after a full-update peak-memory sanity test.
                 if cfg['reward_gpu'] == args.gpu and not cfg.get('allow_reward_colocation'):
                     raise ValueError('Use separate policy and Robometer GPUs')
@@ -182,7 +203,8 @@ def main():
             task.update(status='running',started=time.time())
             with open(Path(cfg['output_dir'])/'console.log','a') as log:
                 command = ([sys.executable, '-u', str(ROOT/'scripts/pi05_ogpo.py')] if cfg.get('native_pi05_lora') else [sys.executable, '-u', __file__, 'run'])
-                process=subprocess.Popen([*command,'--spec',task['spec'],'--gpu',str(args.gpu)],stdout=log,stderr=subprocess.STDOUT)
+                gpu_args=['--gpu',str(args.gpu)]+(['--encoder-gpu',str(args.encoder_gpu)] if args.encoder_gpu is not None else [])
+                process=subprocess.Popen([*command,'--spec',task['spec'],*gpu_args],stdout=log,stderr=subprocess.STDOUT)
                 task['pid']=process.pid
                 status_file.write_text(json.dumps(state,indent=2))
                 code=process.wait()
@@ -192,7 +214,11 @@ def main():
                 raise SystemExit(code)
         return
     cfg=json.loads(Path(args.spec).read_text())
-    os.environ.update(CUDA_VISIBLE_DEVICES=str(args.gpu), MUJOCO_GL="egl",
+    split=args.encoder_gpu is not None and args.encoder_gpu != args.gpu
+    if split:
+        # Visible order: agent GPU first (JAX default device), encoder GPU second.
+        cfg.setdefault('overrides',{})['agent.encoder_device']=1
+    os.environ.update(CUDA_VISIBLE_DEVICES=f"{args.gpu},{args.encoder_gpu}" if split else str(args.gpu), MUJOCO_GL="egl",
         MUJOCO_EGL_DEVICE_ID=str(args.gpu), EGL_DEVICE_ID=str(args.gpu),
         XLA_PYTHON_CLIENT_PREALLOCATE="false", OGPO_LIBERO_SPEC=str(Path(args.spec).resolve()),
         OGPO_LOCAL_ONLY="1", WANDB_MODE="disabled", OGPO_ROLLING_ONLY="1",
@@ -200,6 +226,15 @@ def main():
         OGPO_ENCODER_BATCH_SIZE="1", OGPO_FEATURE_CACHE=cfg.get("feature_cache", cfg["output_dir"]+"/features.npy"),
         OGPO_EXP_ROOT=cfg["output_dir"]+"/logs", OGPO_CHECKPOINT_ROOT=cfg["output_dir"]+"/checkpoints",
         OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="1")
+    # Extra environment for the Robometer worker (inherits ours), e.g. a shared read-only HF cache.
+    os.environ.update({k: str(v) for k, v in cfg.get('reward_env', {}).items()})
+    if cfg.get('xla_preallocate'):
+        # Reserve JAX's pool (default 75% per visible card) at start-up instead of growing it at the
+        # first update, so a fleet job that sees the card half-empty during warm-up cannot fill it.
+        os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'true'
+    if cfg.get('xla_mem_fraction'):
+        # Pool size per card when Robometer shares it (JAX's default 75% would leave the worker no room).
+        os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(cfg['xla_mem_fraction'])
     if args.mode == "smoke":
         from envs.libero_utils import LiberoEnv
         env=LiberoEnv(evaluation=True)
@@ -338,6 +373,8 @@ def main():
         Path(cfg['output_dir'],'bc_benchmark.json').write_text(json.dumps(result,indent=2))
         print(json.dumps(result,indent=2),flush=True)
         return
+    if args.mode == "run":
+        start_memory_log(Path(cfg['output_dir'])/'gpu_memory.jsonl')
     cli=[]
     for key,value in overrides(cfg).items():
         cli.append('--'+key+'='+(value if isinstance(value,str) else json.dumps(value)))

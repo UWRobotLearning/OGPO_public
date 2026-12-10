@@ -356,8 +356,8 @@ def main():
     prefixes = ["eval", "env", "offline_agent", "memory"]
     if env_name.startswith('libero-'):
         from envs.libero_utils import spec
-        if spec().get('reward') in ('svm', 'wgan'):
-            prefixes.append(spec()['reward'])
+        if spec().get('reward') in ('svm', 'wgan', 'irlhf'):
+            prefixes.append('wgan' if spec()['reward'] == 'irlhf' else spec()['reward'])
     online_steps = train_config["online_steps"]
     bc_only = train_config["bc_only"]
     if online_steps > 0 and not bc_only:

@@ -170,7 +170,12 @@ class Dataset(FrozenDict):
         reward_fn = getattr(self, 'reward_fn', None)
         if reward_fn is not None:
             # (s, s') rewards (WGAN) also read the next observations; others keep the 3-arg call.
-            if getattr(reward_fn, 'needs_next_observations', False):
+            # IRLHF also reads a stored per-transition column (aux_key: Robometer progress).
+            aux_key = getattr(reward_fn, 'aux_key', None)
+            if aux_key is not None:
+                rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq, next_obs_seq,
+                                        aux=self[aux_key][seq_idxs])
+            elif getattr(reward_fn, 'needs_next_observations', False):
                 rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq, next_obs_seq)
             else:
                 rewards_seq = reward_fn(obs_seq, actions_seq, rewards_seq)

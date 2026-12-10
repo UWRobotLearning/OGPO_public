@@ -36,7 +36,7 @@ class LiberoEnv(gym.Env):
         self.evaluation = evaluation
         self.episode = 0
         self.cfg = cfg
-        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer', 'svm', 'wgan'):
+        if cfg.get('reward', 'sparse_minus_one') not in ('sparse_minus_one', 'robometer', 'svm', 'wgan', 'irlhf'):
             raise ValueError('Unknown LIBERO reward')
         self.reward_client = None
         self.reward_history = []
@@ -73,6 +73,11 @@ class LiberoEnv(gym.Env):
             self.close()
             raise
         atexit.register(self.close)
+        if (not evaluation and cfg.get('reward') in ('robometer', 'irlhf')
+                and cfg.get('reward_worker_at_start')):
+            # Load Robometer now rather than at the first training step (after the step-0 eval), so its
+            # memory is taken while the card is still ours.
+            self._start_reward_worker()
 
     def receive(self):
         if not self.connection.poll(180):
@@ -91,14 +96,34 @@ class LiberoEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        # Evaluation always cycles through the same held-out official states.
-        index = 25 + self.episode % 25 if self.evaluation else None
+        # Evaluation cycles through the held-out official states 25-49. A spec may set eval_init_offset 0 to
+        # evaluate on the 25 training start states instead (final-checkpoint generalisation evals).
+        index = int(self.cfg.get('eval_init_offset', 25)) + self.episode % 25 if self.evaluation else None
         self.episode += 1
         self.connection.send(("reset", index))
         result = self.receive()
         observation = self.convert(result)
         self.reward_history = [self.last_image.copy()]
         return observation, {"init_state_id": result["init_state_id"], **self.last_telemetry}
+
+    def _start_reward_worker(self):
+        sys.path.append(self.cfg['policy_repo'])
+        from experiments.reward_audit.rpc import RewardClient
+        out = Path(self.cfg['output_dir']) / 'reward_backend'
+        out.mkdir(exist_ok=True)
+        cfg = dict(reward_python=self.cfg['policy_repo']+'/.venv-reward/bin/python',
+                   reward_checkpoint=self.cfg['reward_checkpoint'], torch_threads=4,
+                   reward_batch_size=1, worker_timeout=1200)
+        (out/'config.json').write_text(json.dumps(cfg, indent=2))
+        previous = os.environ.get('PYTHONPATH')
+        os.environ['PYTHONPATH'] = self.cfg['policy_repo']
+        try:
+            self.reward_client = RewardClient(cfg, out, self.cfg['reward_gpu'])
+        finally:
+            if previous is None:
+                os.environ.pop('PYTHONPATH', None)
+            else:
+                os.environ['PYTHONPATH'] = previous
 
     def learned_reward(self):
         """Same frozen Robometer worker/decoder as policy-learning experiments.
@@ -107,23 +132,7 @@ class LiberoEnv(gym.Env):
         simulator. Progress-minus-one matches OGPO's [-1, 0] reward/Q bounds.
         """
         if self.reward_client is None:
-            sys.path.append(self.cfg['policy_repo'])
-            from experiments.reward_audit.rpc import RewardClient
-            out = Path(self.cfg['output_dir']) / 'reward_backend'
-            out.mkdir(exist_ok=True)
-            cfg = dict(reward_python=self.cfg['policy_repo']+'/.venv-reward/bin/python',
-                       reward_checkpoint=self.cfg['reward_checkpoint'], torch_threads=4,
-                       reward_batch_size=1, worker_timeout=1200)
-            (out/'config.json').write_text(json.dumps(cfg, indent=2))
-            previous = os.environ.get('PYTHONPATH')
-            os.environ['PYTHONPATH'] = self.cfg['policy_repo']
-            try:
-                self.reward_client = RewardClient(cfg, out, self.cfg['reward_gpu'])
-            finally:
-                if previous is None:
-                    os.environ.pop('PYTHONPATH', None)
-                else:
-                    os.environ['PYTHONPATH'] = previous
+            self._start_reward_worker()
         self.reward_history.append(self.last_image.copy())
         indices = np.linspace(0, len(self.reward_history)-1,
                               min(len(self.reward_history), self.cfg.get('max_frames', 8))).astype(int)
@@ -139,7 +148,7 @@ class LiberoEnv(gym.Env):
         success = result["terminated"]
         # Original OGPO's sparse Robomimic convention, recorded in spec.
         reward = float(result["sparse"]) - 1.0
-        if self.cfg.get('reward') in ('svm', 'wgan'):
+        if self.cfg.get('reward') in ('svm', 'wgan', 'irlhf'):
             # Store the 0/1 outcome. The learned reward is applied at replay sampling.
             reward = float(result['sparse'])
         observation = self.convert(result)
@@ -149,6 +158,11 @@ class LiberoEnv(gym.Env):
             reward, progress, probability = self.learned_reward()
             info.update(robometer_progress=progress, robometer_success=probability,
                         training_success=float(probability >= self.cfg.get('success_threshold', 0.65)))
+        elif not self.evaluation and self.cfg.get('reward') == 'irlhf':
+            # Same frozen Robometer scoring; the progress is stored in replay and added to the WGAN
+            # reward at sampling. Success labels stay the simulator's, as in the WGAN arm.
+            _, progress, probability = self.learned_reward()
+            info.update(robometer_progress=progress, robometer_success=probability)
         return observation, reward, success, result["truncated"], info
 
     def render(self):

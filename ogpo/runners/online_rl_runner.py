@@ -452,6 +452,8 @@ def run_online_rl(
             rb_template['next_full_states'] = example_batch['full_states']
         if mc_regression:
             rb_template['mc_returns'] = np.array(0.0)
+        if getattr(getattr(env, 'unwrapped', env), 'cfg', {}).get('reward') == 'irlhf':
+            rb_template['rbm_progress'] = np.array(0.0, np.float32)
         replay_buffer = ReplayBuffer.create(
             rb_template, buffer_size, numpy_rng=np.random.default_rng(seed + 30000))
 
@@ -479,13 +481,22 @@ def run_online_rl(
         print(f'[SVM] Activated: {svm.gradient_steps} discriminator updates every '
               f'{svm.update_every} physical steps; replay rewards are relabeled at sampling.', flush=True)
     wgan = None
-    if env_cfg.get('reward') == 'wgan':
+    if env_cfg.get('reward') in ('wgan', 'irlhf'):
         if (is_resumed or offline_ratio or mc_regression or q_warmup_steps or bc_refine_steps
                 or has_images or encode_fn is None or algo_name != 'ogpo'):
-            raise ValueError('WGAN reward supports fresh, pure-online OGPO with frozen pre-encoded features only')
-        from ogpo.wgan_reward import WGANReward
-        wgan = WGANReward(example_batch['observations'].shape[-1], seed, demo_dataset,
-                          **env_cfg.get('wgan', {}))
+            raise ValueError('WGAN/IRLHF reward supports fresh, pure-online OGPO with frozen pre-encoded features only')
+        if env_cfg.get('reward') == 'irlhf':
+            from ogpo.irlhf_reward import IRLHFReward
+            wgan = IRLHFReward(example_batch['observations'].shape[-1], seed, demo_dataset,
+                               **env_cfg.get('wgan', {}), **env_cfg.get('irlhf', {}))
+            print(f'[IRLHF] r = {wgan.scale} * clip(w (f - A) + (1 - w)(L - A), +-{wgan.clip}) + {wgan.h_coeff} * '
+                  f'(robometer_progress - 1); w ramps 0 -> 1 over steps {wgan.ramp_start}-'
+                  f'{wgan.ramp_start + wgan.ramp_steps}' + (' (no ramp: w = 1)' if wgan.ramp_steps == 0 else ''),
+                  flush=True)
+        else:
+            from ogpo.wgan_reward import WGANReward
+            wgan = WGANReward(example_batch['observations'].shape[-1], seed, demo_dataset,
+                              **env_cfg.get('wgan', {}))
         from ogpo.svm_logging import TrainingEpisodes
         episode_log = TrainingEpisodes(save_dir, window=20)
         replay_buffer.reward_fn = wgan
@@ -662,6 +673,11 @@ def run_online_rl(
         if ob_full_state is not None and encode_fn is None:
             transition['full_states'] = ob_full_state
             transition['next_full_states'] = next_ob_full_state
+        if 'rbm_progress' in replay_buffer:
+            # IRLHF: Robometer progress of s' (scored by the frozen worker in env.step), relabeled with f.
+            if 'robometer_progress' not in info:
+                raise RuntimeError('IRLHF needs robometer_progress from every training step')
+            transition['rbm_progress'] = np.float32(info['robometer_progress'])
         trajectory_buffer.append(transition)
 
         if should_log_step_data and i % step_data_log_interval == 0:
@@ -729,6 +745,8 @@ def run_online_rl(
         # WGAN reward: one (or gradient_steps) critic update every update_every physical steps, as
         # the stack does per environment step. Diagnostics, the CSV row and snapshots run every
         # log_every updates, so lag k = k * log_every updates.
+        if wgan is not None and hasattr(wgan, 'set_step'):
+            wgan.set_step(i)   # IRLHF ramp clock (physical steps)
         if wgan is not None and i % wgan.update_every == 0:
             info = wgan.update(replay_buffer)
             if wgan.log_due():

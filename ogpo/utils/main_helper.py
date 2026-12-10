@@ -294,10 +294,12 @@ def get_q_bounds(env_name: str, discount: float) -> Tuple[float, float]:
             svm = cfg.get('svm', {})
             bound = svm.get('scale', .05) * svm.get('clip', 20.)
             return -bound / (1 - discount), (1 + bound) / (1 - discount)
-        if cfg.get('reward') == 'wgan':
+        if cfg.get('reward') in ('wgan', 'irlhf'):
             wgan = cfg.get('wgan', {})
             bound = wgan.get('scale', .0025) * wgan.get('clip', 400.)
-            return -bound / (1 - discount), (wgan.get('outcome_weight', 0.) + bound) / (1 - discount)
+            # IRLHF adds h_coeff * (progress - 1) in [-h_coeff, 0].
+            h = cfg.get('irlhf', {}).get('h_coeff', .15) if cfg.get('reward') == 'irlhf' else 0.
+            return -(bound + h) / (1 - discount), (wgan.get('outcome_weight', 0.) + bound) / (1 - discount)
         return -1.0 / (1 - discount), 0.0
     from envs.robomimic_utils import is_robomimic_env
     from envs.env_utils import GYMNASIUM_ROBOTICS_ADROITHAND_ENVS
