@@ -240,3 +240,222 @@ def test_saturation_fraction_reports_a_too_small_clip():
     assert tight.drift(rb)['reward_saturated_frac'] == 1.0
     assert wide.drift(rb)['reward_saturated_frac'] == 0.0
     assert set(wide.drift(rb)) <= set(wide.diagnostic_keys())
+
+
+# ---- sf_negatives='success_episodes' (12-04): frame-term negatives from successful episodes only ----
+
+def _is_in(rows, pool):
+    return np.array([np.any(np.all(np.isclose(r, pool), -1)) for r in rows])
+
+
+def test_sf_negatives_success_episodes_draws_only_non_frame_rows_of_successful_episodes():
+    rb = replay(successes=3, failures=6)
+    w = WGANReward(3, 0, demos(), batch_size=64, sf_negatives='success_episodes')
+    batch, stats = w._batch(rb)
+    n = rb.size
+    succ = rb._traj_success_mask[:n]
+    frames = succ & (rb['terminals'][:n] > 0)
+    allowed = rb['observations'][np.flatnonzero(succ & ~frames)]
+    forbidden = rb['observations'][np.flatnonzero(~succ | frames)]   # failed rows + success frames
+    assert _is_in(batch['sf_neg_o'], allowed).all()
+    assert not _is_in(batch['sf_neg_o'], forbidden).any()
+    assert not _is_in(batch['sf_neg_o'], w.demo_obs).any()            # demos never sfneg
+    assert stats['sf_term_active'] == 1. and stats['sf_neg_pool_rows'] == (succ & ~frames).sum() == 12
+    np.testing.assert_allclose(stats['sf_neg_replay_success_share'], 12 / (45 - 3))
+    # the episode-wise term is untouched by the mode
+    assert not _is_in(batch['neg_o'], rb['observations'][np.flatnonzero(succ)]).any()
+
+
+def test_sf_negatives_success_episodes_skips_the_term_before_the_first_success():
+    rb = replay(successes=0, failures=6)
+    w = WGANReward(3, 0, demos(), batch_size=32, hidden_dims=(16,), sf_negatives='success_episodes',
+                   log_every=1, drift_lags=(1,), probe_size=16)
+    batch, stats = w._batch(rb)
+    assert 'sf_neg_o' not in batch and stats['sf_term_active'] == 0. and stats['sf_neg_pool_rows'] == 0.
+    info = w.update(rb)
+    assert np.isfinite(info['wgan_margin']) and w.ready
+    for k in ('sf_margin', 'sf_gp_loss', 'sf_minus_demo'):      # columns kept, values NaN
+        assert k in info and np.isnan(info[k])
+    # once a success arrives the term switches on
+    rb2 = replay(successes=2, failures=6)
+    info = w.update(rb2)
+    assert info['sf_term_active'] == 1. and np.isfinite(info['sf_margin'])
+
+
+def test_sf_negatives_default_draws_the_same_batches_as_before():
+    """Default mode keeps the old pool and the old RNG stream (only extra stats columns)."""
+    rb = replay(successes=3, failures=6)
+    a = WGANReward(3, 0, demos(), batch_size=32)
+    b = WGANReward(3, 0, demos(), batch_size=32, sf_negatives='replay')
+    for _ in range(3):
+        ba, _ = a._batch(rb)
+        bb, sb = b._batch(rb)
+        for k in ba:
+            np.testing.assert_array_equal(ba[k], bb[k])
+    frames = rb._traj_success_mask[:rb.size] & (rb['terminals'][:rb.size] > 0)
+    assert sb['sf_neg_pool_rows'] == (~frames).sum()
+
+
+def test_sf_negatives_rejects_unknown_mode():
+    import pytest
+    with pytest.raises(ValueError):
+        WGANReward(3, 0, demos(), sf_negatives='demos')
+
+
+def test_sf_negatives_success_episodes_trains_and_ranks_frame_over_its_episode():
+    rb = replay(successes=4, failures=6)
+    w = WGANReward(3, 0, demos(), batch_size=32, hidden_dims=(32, 32), gp_coeff=10., learning_rate=1e-3,
+                   sf_negatives='success_episodes')
+    for _ in range(100):
+        info = w.update(rb)
+    assert np.isfinite(info['sf_margin']) and info['sf_margin'] > 0
+
+
+# ---- throughput term (wgan.throughput_term) ---------------------------------------------------
+def demos_var(lengths=(4, 8, 12, 16), dim=3):
+    """Demos of different lengths; column 0 of every row holds its demo's length (to trace rows)."""
+    rng = np.random.default_rng(0)
+    obs = np.concatenate([np.c_[np.full(L, float(L)), rng.normal(1, .1, (L, dim - 1))] for L in lengths]).astype(np.float32)
+    terminals = np.zeros(len(obs), np.float32)
+    terminals[np.cumsum(lengths) - 1] = 1
+    return {'observations': obs, 'next_observations': obs + .05, 'terminals': terminals}
+
+
+def replay_var(success_lengths=(3, 6, 9, 20), failures=3, fail_length=10, dim=3, size=256, tag=True, order=None):
+    """Column 0 = the episode's length for successful episodes, -1 for failed ones."""
+    template = dict(observations=np.zeros(dim, np.float32), next_observations=np.zeros(dim, np.float32),
+                    actions=np.zeros(2, np.float32), rewards=np.float32(0), terminals=np.float32(0), masks=np.float32(1))
+    rb = ReplayBuffer.create(template, size, numpy_rng=np.random.default_rng(8))
+    rng = np.random.default_rng(1)
+    episodes = [(1, L) for L in success_lengths] + [(0, fail_length)] * failures
+    for outcome, L in (episodes if order is None else [episodes[i] for i in order]):
+        for step in range(L):
+            o = np.r_[float(L) if outcome else -1., rng.normal(.8 if outcome else -1., .1, dim - 1)].astype(np.float32)
+            last = step == L - 1
+            rb.add_transition(dict(observations=o, next_observations=o + .05, actions=np.zeros(2, np.float32),
+                                   rewards=float(outcome and last), terminals=float(last),
+                                   masks=float(not (outcome and last)), is_success=float(outcome)))
+    return rb
+
+
+TP = dict(batch_size=64, success_positive_gate=0., success_positive_ramp=0., throughput_term=True)
+
+
+def test_throughput_demo_and_replay_episode_lengths():
+    w = WGANReward(3, 0, demos_var(), **TP)
+    np.testing.assert_array_equal(w.demo_len, w.demo_obs[:, 0].astype(int))
+    rb = replay_var(order=[0, 4, 1, 2, 5, 3, 6])      # successes next to each other and split by failures
+    lens = w._replay_episode_len(rb)
+    np.testing.assert_array_equal(lens, np.maximum(rb['observations'][:rb.size, 0], 0).astype(int))
+    # incremental: rows added after the first call are scanned on the next one, earlier rows kept
+    rb2 = replay_var(success_lengths=(5,), failures=1)
+    w2 = WGANReward(3, 0, demos_var(), **TP)
+    assert w2._replay_episode_len(rb2).tolist() == [5] * 5 + [0] * 10
+    for step in range(7):
+        o = np.r_[7., np.zeros(2)].astype(np.float32)
+        rb2.add_transition(dict(observations=o, next_observations=o, actions=np.zeros(2, np.float32), rewards=0.,
+                                terminals=float(step == 6), masks=1., is_success=1.))
+    assert w2._replay_episode_len(rb2).tolist() == [5] * 5 + [0] * 10 + [7] * 7
+
+
+def test_throughput_split_is_strict_and_drawn_from_the_sampled_positives():
+    w = WGANReward(3, 0, demos_var(), **TP)
+    rb = replay_var()
+    for _ in range(5):
+        batch, stats = w._batch(rb)
+        thr = stats['tp_threshold_len']
+        pos_len = np.r_[batch['pos_o'][:, 0]]
+        assert thr == np.median(pos_len) and stats['tp_term_active'] == 1.
+        assert (batch['tp_pos_o'][:, 0] < thr).all() and (batch['tp_neg_o'][:, 0] >= thr).all()
+        assert batch['tp_pos_o'].shape == batch['tp_neg_o'].shape == batch['pos_o'].shape
+        is_in = lambda rows, pool: np.array([np.any(np.all(r == pool, -1)) for r in rows])
+        assert is_in(batch['tp_pos_o'], batch['pos_o']).all() and is_in(batch['tp_neg_o'], batch['pos_o']).all()
+        np.testing.assert_allclose(stats['tp_pos_len_mean'], batch['tp_pos_o'][:, 0].mean(), rtol=1e-6)
+        np.testing.assert_allclose(stats['tp_pos_share'], (pos_len < thr).mean())
+        assert stats['tp_pos_share'] <= .5
+
+
+def test_throughput_term_leaves_every_other_draw_unchanged():
+    rb = replay_var()
+    a = WGANReward(3, 0, demos_var(), **{**TP, 'throughput_term': False})
+    b = WGANReward(3, 0, demos_var(), **TP)
+    for _ in range(3):
+        ba, sa = a._batch(rb)
+        bb, sb = b._batch(rb)
+        assert not any(k.startswith('tp_') for k in list(ba) + list(sa))
+        for k in ba:
+            np.testing.assert_array_equal(ba[k], bb[k])
+        assert {k: v for k, v in sb.items() if not k.startswith('tp_')} == sa
+
+
+def test_throughput_term_is_skipped_when_every_positive_has_one_length():
+    w = WGANReward(3, 0, demos(), batch_size=32, success_positive_gate=0., success_positive_ramp=0., throughput_term=True)
+    rb = replay(successes=3, failures=3)                 # demos and successes are all 5 steps long
+    batch, stats = w._batch(rb)
+    assert 'tp_pos_o' not in batch and stats['tp_term_active'] == 0. and stats['tp_threshold_len'] == 5.
+    info = w.update(rb)
+    assert np.isnan(info['tp_margin']) and np.isnan(info['tp_gp_loss']) and np.isfinite(info['loss'])
+    keys_off = set(info)
+    info_on = WGANReward(3, 0, demos_var(), **TP).update(replay_var())
+    assert set(info_on) == keys_off and np.isfinite(info_on['tp_margin'])     # CSV header holds either way
+
+
+def test_throughput_negatives_slow_and_failed_takes_half_from_failed_episodes():
+    w = WGANReward(3, 0, demos_var(), **TP, tp_negatives='slow_and_failed')
+    batch, stats = w._batch(replay_var())
+    assert (batch['tp_neg_o'][:32, 0] >= stats['tp_threshold_len']).all() and (batch['tp_neg_o'][32:, 0] == -1).all()
+    assert (batch['tp_pos_o'][:, 0] > 0).all()
+    import pytest
+    with pytest.raises(ValueError):
+        WGANReward(3, 0, demos_var(), throughput_term=True, tp_negatives='nope')
+
+
+def test_throughput_term_trains_and_ranks_fast_episode_rows_over_slow_ones():
+    """Rows carry their episode's length in column 0, so the term alone can order them."""
+    d, rb = demos_var(), replay_var()
+    on = WGANReward(3, 0, d, **TP, learning_rate=1e-3, gp_coeff=1.)
+    off = WGANReward(3, 0, d, **{**TP, 'throughput_term': False}, learning_rate=1e-3, gp_coeff=1.)
+    for _ in range(300):
+        info = on.update(rb)
+        off.update(rb)
+    assert info['tp_margin'] > 0 and info['tp_term_active'] == 1.
+    succ = np.flatnonzero(rb._traj_success_mask[:rb.size])
+    o, nx = rb['observations'][succ], rb['next_observations'][succ]
+    fast = o[:, 0] <= 6
+    gap = lambda w: (lambda r: r[fast].mean() - r[~fast].mean())(w(o, None, np.zeros(len(o), np.float32), nx))
+    assert gap(on) > gap(off) and gap(on) > 0
+
+
+def test_throughput_resume_state_round_trip_and_irlhf_kwargs():
+    from ogpo.irlhf_reward import IRLHFReward
+    rb = replay_var()
+    a = IRLHFReward(3, 0, demos_var(), **TP, tp_coeff=.5)
+    assert a.throughput_term and a.tp_coeff == .5
+    for _ in range(3):
+        a.update(rb)
+    b = IRLHFReward(3, 0, demos_var(), **TP, tp_coeff=.5)
+    b.load_resume_state(a.resume_state())
+    ia, ib = a.update(rb), b.update(rb)
+    for k in ia:
+        np.testing.assert_allclose(ia[k], ib[k], rtol=1e-5, err_msg=k)
+
+
+def test_throughput_pool_own_splits_only_the_learners_rows():
+    w = WGANReward(3, 0, demos_var(), **TP, tp_pool='own')
+    rb = replay_var()                                   # own successes of 3, 6, 9, 20 steps; demos 4-16
+    own_x = rb['observations'][np.flatnonzero(rb._traj_success_mask[:rb.size])]
+    is_in = lambda rows, pool: np.array([np.any(np.all(r == pool, -1)) for r in rows])
+    for _ in range(4):
+        batch, stats = w._batch(rb)
+        own_len = batch['pos_o'][batch['pos_is_demo'] == 0][:, 0]
+        assert stats['tp_threshold_len'] == np.median(own_len)
+        assert is_in(batch['tp_pos_o'], own_x).all() and is_in(batch['tp_neg_o'], own_x).all()
+        assert (batch['tp_pos_o'][:, 0] < stats['tp_threshold_len']).all()
+        assert stats['tp_pos_demo_share'] == 0. and stats['tp_neg_demo_share'] == 0.
+    # no own rows in the sample (gate closed): term off
+    closed = WGANReward(3, 0, demos_var(), batch_size=64, success_positive_gate=.99, throughput_term=True, tp_pool='own')
+    batch, stats = closed._batch(rb)
+    assert stats['tp_term_active'] == 0. and 'tp_pos_o' not in batch
+    import pytest
+    with pytest.raises(ValueError):
+        WGANReward(3, 0, demos_var(), throughput_term=True, tp_pool='nope')

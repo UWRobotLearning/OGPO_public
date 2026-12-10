@@ -10,7 +10,22 @@ Production term   -E_pos f + E_neg f + gp_coeff * GP(pos, neg)
 Success-frame term (add, x sf_coeff)   -E_sfpos f + E_sfneg f + gp_coeff * GP(sfpos, sfneg)
   sfpos = transitions INTO a success frame, uniform over demo last transitions and the
           pool's success-terminal transitions
-  sfneg = replay transitions minus success-frame rows (before the success exclusion)
+  sfneg = replay transitions minus success-frame rows (before the success exclusion);
+          sf_negatives='success_episodes' keeps only the rows of the learner's successful
+          episodes (their non-success frames). The term is skipped for an update while that
+          pool is empty (before the first success); sf_term_active logs it. Demo rows are never
+          sfneg in either mode.
+Throughput term (throughput_term=True; add, x tp_coeff)   -E_tppos f + E_tpneg f + gp_coeff * GP(tppos, tpneg)
+  Splits the positives sampled for the production term (demo rows + the learner's success-episode
+  rows) by the LENGTH of the episode each row belongs to (shorter successful episode = higher
+  throughput). tppos = the sampled rows whose episode is STRICTLY shorter than the sample's median
+  episode length; tpneg = the remaining sampled rows (ties with the median included). Both sides are
+  resampled with replacement to batch_size. tp_negatives='slow_and_failed' replaces half of tpneg
+  with rows of failed episodes. The term is skipped for an update when either side is empty
+  (every sampled row from episodes of one length); tp_term_active logs it.
+  tp_pool='own' splits only the learner's own success-episode rows of that sample (demo rows on
+  neither side), so the threshold follows the learner's own episode lengths; the term is then off
+  until the sample holds own rows of two different lengths.
 GP = blended-point WGAN-GP: (||grad f(lerp(pos, neg, u))|| - gp_target)^2.
 
 The RL reward relabels replay at sampling (like SVM):
@@ -59,12 +74,12 @@ def _standardise(obs, next_obs, mean, std):
     return jnp.concatenate([(obs - mean) / std, (next_obs - mean) / std], -1)
 
 
-@partial(jax.jit, static_argnames=('use_sf',))
-def _update(state, raw, mean, std, key, gp_coeff, gp_target, sf_coeff, use_sf):
+@partial(jax.jit, static_argnames=('use_sf', 'use_tp'))
+def _update(state, raw, mean, std, key, gp_coeff, gp_target, sf_coeff, use_sf, tp_coeff=0., use_tp=False):
     """raw holds UNstandardised (obs, next_obs) rows; standardising on device keeps the
     host to plain gathers (it dominated the per-step cost on the host)."""
     batch = {k: _standardise(raw[k + '_o'], raw[k + '_n'], mean, std)
-             for k in (('pos', 'neg', 'sf_pos', 'sf_neg') if use_sf else ('pos', 'neg'))}
+             for k in ('pos', 'neg') + (('sf_pos', 'sf_neg') if use_sf else ()) + (('tp_pos', 'tp_neg') if use_tp else ())}
     batch['pos_is_demo'] = raw['pos_is_demo']
     def loss_fn(params):
         f = lambda x: state.apply_fn({'params': params}, x)
@@ -82,6 +97,12 @@ def _update(state, raw, mean, std, key, gp_coeff, gp_target, sf_coeff, use_sf):
             loss = loss + sf_coeff * (-sfp.mean() + sfn.mean() + gp_coeff * sf_gp)
             info.update(sf_margin=sfp.mean() - sfn.mean(), sf_gp_loss=sf_gp,
                         sf_minus_demo=sfp.mean() - info['demo_mean'])
+        if use_tp:
+            k3 = jax.random.fold_in(key, 3)   # leaves k1, k2 (and so the default path) unchanged
+            tpp, tpn = f(batch['tp_pos']), f(batch['tp_neg'])
+            tp_gp, _ = _gradient_penalty(f, batch['tp_pos'], batch['tp_neg'], k3, gp_target)
+            loss = loss + tp_coeff * (-tpp.mean() + tpn.mean() + gp_coeff * tp_gp)
+            info.update(tp_margin=tpp.mean() - tpn.mean(), tp_gp_loss=tp_gp)
         info['loss'] = loss
         return loss, info
     (_, info), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
@@ -104,7 +125,19 @@ class WGANReward(LearnedRewardDiagnostics):
                  hidden_dims=(512, 512), gp_coeff=100., gp_target=1.,
                  success_frame=True, sf_coeff=1., success_positive_frac=.5,
                  success_positive_gate=.05, success_positive_ramp=.05, level_ema=.99,
-                 log_every=1000, snapshot_every=10, drift_lags=(1, 5, 10), probe_size=4096):
+                 log_every=1000, snapshot_every=10, drift_lags=(1, 5, 10), probe_size=4096,
+                 sf_negatives='replay', throughput_term=False, tp_coeff=1., tp_negatives='slow_successes',
+                 tp_pool='sampled'):
+        if tp_pool not in ('sampled', 'own'):
+            raise ValueError("tp_pool must be 'sampled' or 'own'")
+        self.tp_pool = str(tp_pool)
+        if tp_negatives not in ('slow_successes', 'slow_and_failed'):
+            raise ValueError("tp_negatives must be 'slow_successes' or 'slow_and_failed'")
+        if not (np.isfinite(tp_coeff) and tp_coeff >= 0):
+            raise ValueError('tp_coeff must be finite and >= 0')
+        self.throughput_term, self.tp_coeff, self.tp_negatives = bool(throughput_term), float(tp_coeff), str(tp_negatives)
+        if sf_negatives not in ('replay', 'success_episodes'):
+            raise ValueError("sf_negatives must be 'replay' or 'success_episodes'")
         if not (np.isfinite([scale, clip, learning_rate, gp_coeff, gp_target]).all()
                 and scale >= 0 and clip > 0 and learning_rate > 0 and gp_coeff >= 0):
             raise ValueError('WGAN reward requires finite scale >= 0, clip > 0, learning_rate > 0, gp_coeff >= 0')
@@ -116,10 +149,12 @@ class WGANReward(LearnedRewardDiagnostics):
         self.batch_size, self.gradient_steps, self.update_every = int(batch_size), int(gradient_steps), int(update_every)
         self.gp_coeff, self.gp_target, self.sf_coeff = float(gp_coeff), float(gp_target), float(sf_coeff)
         self.success_frame = bool(success_frame)
+        self.sf_negatives = str(sf_negatives)
         self.sp_frac, self.sp_gate, self.sp_ramp = float(success_positive_frac), float(success_positive_gate), float(success_positive_ramp)
         # Diagnostics, CSV rows and snapshots run every log_every updates: lag k = k log intervals.
         self.level_ema, self.log_every = float(level_ema), int(log_every)
         self.rng = np.random.default_rng(seed + 74000)
+        self._tp_rng = np.random.default_rng(seed + 77000)
         self.key = jax.random.PRNGKey(seed + 75000)
 
         # Demonstrations: frozen features with their next observations; success frames are
@@ -138,6 +173,12 @@ class WGANReward(LearnedRewardDiagnostics):
         degenerate = np.allclose(d_next[terminals], d_obs[terminals]) if len(terminals) else False
         self.demo_sf = terminals - 1 if degenerate else terminals
         self.demo_sf = self.demo_sf[self.demo_sf >= 0]
+        # Episode length of every demo row (steps of the demonstration it belongs to).
+        ends = np.append(terminals, len(d_obs) - 1) if (not len(terminals) or terminals[-1] != len(d_obs) - 1) else terminals
+        starts = np.concatenate([[0], ends[:-1] + 1])
+        self.demo_len = np.repeat(ends - starts + 1, ends - starts + 1).astype(np.int64)
+        self._ep_len = np.zeros(0, np.int64)   # per replay row: length of its successful episode (0 = unknown / failed)
+        self._ep_len_seen = 0
         if self.success_frame and not len(self.demo_sf):
             raise ValueError('success-frame term needs demo terminals (each demo ends in success)')
 
@@ -152,6 +193,55 @@ class WGANReward(LearnedRewardDiagnostics):
     # ---- data (host does raw gathers only; standardisation happens on device) ------------------
     def _replay_rows(self, replay, idx):
         return replay['observations'][idx], replay['next_observations'][idx]
+
+    def _replay_episode_len(self, replay):
+        """Length (rows = physical steps) of the successful episode each replay row belongs to; 0 for rows of
+        failed episodes. Episodes are written whole at their end, so only rows added since the last call are
+        scanned; a successful episode is a contiguous run of success rows ending at its terminal row."""
+        n = replay.size
+        if len(self._ep_len) != replay.max_size or n < self._ep_len_seen:
+            self._ep_len, self._ep_len_seen = np.zeros(replay.max_size, np.int64), 0
+        if n > self._ep_len_seen:
+            succ = replay._traj_success_mask[:n]
+            term = np.asarray(replay['terminals'][:n]) > 0
+            for e in np.flatnonzero(succ[self._ep_len_seen:] & term[self._ep_len_seen:]) + self._ep_len_seen:
+                b = e
+                while b > 0 and succ[b - 1] and not term[b - 1]:
+                    b -= 1
+                self._ep_len[b:e + 1] = e - b + 1
+            self._ep_len_seen = n
+        return self._ep_len[:n]
+
+    def _throughput_split(self, replay, batch, demo_pick, succ_pick, non_succ):
+        """Split the sampled positives by their episode's length; returns the stats, adds tp_* rows to batch."""
+        nan = float('nan')
+        stats = dict(tp_term_active=0., tp_threshold_len=nan, tp_pos_len_mean=nan, tp_neg_len_mean=nan,
+                     tp_pos_demo_share=nan, tp_neg_demo_share=nan, tp_pos_share=nan)
+        lens = self.demo_len[demo_pick]
+        if len(succ_pick):
+            lens = np.concatenate([lens, self._replay_episode_len(replay)[succ_pick]])
+        known = lens > 0                      # a success row whose episode end is not in the replay yet
+        if self.tp_pool == 'own':
+            known &= batch['pos_is_demo'] == 0
+        if not known.any():
+            return stats
+        thr = float(np.median(lens[known]))
+        fast, slow = np.flatnonzero(known & (lens < thr)), np.flatnonzero(known & (lens >= thr))
+        stats.update(tp_threshold_len=thr, tp_pos_share=float(len(fast) / known.sum()))
+        if not len(fast) or not len(slow):
+            return stats
+        B, is_demo = self.batch_size, batch['pos_is_demo']
+        pi, ni = self._tp_rng.choice(fast, B), self._tp_rng.choice(slow, B)
+        batch['tp_pos_o'], batch['tp_pos_n'] = batch['pos_o'][pi], batch['pos_n'][pi]
+        neg_o, neg_n = batch['pos_o'][ni], batch['pos_n'][ni]
+        if self.tp_negatives == 'slow_and_failed':
+            ni = ni[:B // 2]
+            fo, fn = self._replay_rows(replay, self._tp_rng.choice(non_succ, B - B // 2))
+            neg_o, neg_n = np.concatenate([neg_o[:B // 2], fo]), np.concatenate([neg_n[:B // 2], fn])
+        batch['tp_neg_o'], batch['tp_neg_n'] = neg_o, neg_n
+        stats.update(tp_term_active=1., tp_pos_len_mean=float(lens[pi].mean()), tp_neg_len_mean=float(lens[ni].mean()),
+                     tp_pos_demo_share=float(is_demo[pi].mean()), tp_neg_demo_share=float(is_demo[ni].mean()))
+        return stats
 
     def success_positive_frac_now(self, replay):
         if self.sp_frac <= 0 or replay.size == 0:
@@ -173,8 +263,10 @@ class WGANReward(LearnedRewardDiagnostics):
         n_succ = int(round(frac * B)) if len(succ_idx) else 0
         demo_pick = self.rng.integers(0, len(self.demo_obs), B - n_succ)
         pos_o, pos_n = [self.demo_obs[demo_pick]], [self.demo_next[demo_pick]]
+        succ_pick = np.zeros(0, np.int64)
         if n_succ:
-            o, nx = self._replay_rows(replay, self.rng.choice(succ_idx, n_succ))
+            succ_pick = self.rng.choice(succ_idx, n_succ)
+            o, nx = self._replay_rows(replay, succ_pick)
             pos_o.append(o)
             pos_n.append(nx)
         neg_o, neg_n = self._replay_rows(replay, self.rng.choice(non_succ, B))
@@ -182,8 +274,19 @@ class WGANReward(LearnedRewardDiagnostics):
                  'pos_is_demo': np.concatenate([np.ones(B - n_succ, np.float32), np.zeros(n_succ, np.float32)])}
         stats = {'success_positive_frac_eff': frac, 'pool_success_share': float(succ.mean()),
                  'pool_success_frames': float(sf_rows.sum())}
+        if self.throughput_term:
+            # Drawn after the production rows, on its own child stream, so every other draw keeps its value.
+            stats.update(self._throughput_split(replay, batch, demo_pick, succ_pick, non_succ))
         if self.success_frame:
-            sf_neg = np.flatnonzero(~sf_rows)
+            succ_nonframe = succ & ~sf_rows
+            # Composition of the default pool (replay minus success frames), logged in both modes.
+            stats['sf_neg_replay_success_share'] = float(succ_nonframe.sum() / max(int((~sf_rows).sum()), 1))
+            sf_neg = np.flatnonzero(succ_nonframe if self.sf_negatives == 'success_episodes' else ~sf_rows)
+            stats['sf_neg_pool_rows'] = float(len(sf_neg))
+            if not len(sf_neg):        # success_episodes mode before the first success: term off
+                stats.update(sf_term_active=0., sf_pos_demo_share=float('nan'))
+                return batch, stats
+            stats['sf_term_active'] = 1.
             replay_sf = np.flatnonzero(sf_rows)
             pick = self.rng.integers(0, len(self.demo_sf) + len(replay_sf), B)
             from_demo = pick < len(self.demo_sf)
@@ -207,8 +310,15 @@ class WGANReward(LearnedRewardDiagnostics):
             if batch is None:
                 return {'skipped_no_negatives': 1.}
             self.key, sub = jax.random.split(self.key)
+            use_sf = self.success_frame and 'sf_neg_o' in batch
+            use_tp = self.throughput_term and 'tp_neg_o' in batch
             self.state, info = _update(self.state, batch, self.mean, self.std, sub, self.gp_coeff,
-                                       self.gp_target, self.sf_coeff, self.success_frame)
+                                       self.gp_target, self.sf_coeff, use_sf, self.tp_coeff, use_tp)
+            if self.throughput_term and not use_tp:   # keep the CSV columns fixed
+                info = {**info, 'tp_margin': float('nan'), 'tp_gp_loss': float('nan')}
+            if self.success_frame and not use_sf:   # keep the CSV columns fixed (header = first row)
+                info = {**info, 'sf_margin': float('nan'), 'sf_gp_loss': float('nan'),
+                        'sf_minus_demo': float('nan')}
             demo_mean = float(info['demo_mean'])
             self.level = demo_mean if self.level is None else self.level_ema * self.level + (1 - self.level_ema) * demo_mean
         self.ready = True
@@ -270,6 +380,29 @@ class WGANReward(LearnedRewardDiagnostics):
     def snapshot_extra(self):
         return {'optimizer_steps': int(self.state.step),
                 'expert_level': float(self.level) if self.level is not None else None}
+
+    def resume_state(self):
+        """Everything a resumed run needs to continue this reward exactly (host copies)."""
+        return {'state': jax.device_get(serialization.to_state_dict(self.state)),
+                'level': self.level, 'ready': self.ready,
+                'rng': self.rng.bit_generator.state, 'key': np.asarray(self.key),
+                'steps_since_log': self._steps_since_log, 'last_info': dict(self._last_info),
+                'updates_done': self.updates_done, 'history': list(self.history),
+                'probe_rng': self.probe_rng.bit_generator.state,
+                'tp_rng': self._tp_rng.bit_generator.state}
+
+    def load_resume_state(self, saved):
+        self.state = serialization.from_state_dict(self.state, saved['state'])
+        self.level, self.ready = saved['level'], saved['ready']
+        self.rng.bit_generator.state = saved['rng']
+        self.key = jnp.asarray(saved['key'])
+        self._steps_since_log, self._last_info = saved['steps_since_log'], dict(saved['last_info'])
+        self.updates_done = saved['updates_done']
+        self.history.clear()
+        self.history.extend(saved['history'])
+        self.probe_rng.bit_generator.state = saved['probe_rng']
+        if 'tp_rng' in saved:
+            self._tp_rng.bit_generator.state = saved['tp_rng']
 
     def save(self, directory):
         """Rolling critic/optimizer state plus the expert level."""

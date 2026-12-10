@@ -141,6 +141,13 @@ class IRLHFReward(WGANReward):
         return {**super().snapshot_extra(), 'learner_level': self.learner_level, 'ramp_w': self.ramp_w(),
                 'step': self.step}
 
+    def resume_state(self):
+        return {**super().resume_state(), 'learner_level': self.learner_level, 'step': self.step}
+
+    def load_resume_state(self, saved):
+        super().load_resume_state(saved)
+        self.learner_level, self.step = saved['learner_level'], int(saved['step'])
+
     def save(self, directory):
         """Rolling critic/optimizer state plus both levels and the ramp step."""
         target = Path(directory) / 'irlhf_reward.msgpack'
