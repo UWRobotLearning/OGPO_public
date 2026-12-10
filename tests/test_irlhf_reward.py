@@ -169,3 +169,20 @@ def test_runner_stores_progress_and_ramps(tmp_path, monkeypatch):
     assert rows and all(k in rows[0] for k in ('ramp_w', 'learner_level', 'ramp_w_now', 'h_f_raw_std_ratio'))
     assert float(rows[-1]['ramp_w_now']) == 1.
     assert (tmp_path / 'irlhf_reward.msgpack').exists() and (tmp_path / 'irlhf_snapshots' / 'manifest.jsonl').exists()
+
+
+def test_bc_scale_follows_the_ramp_only_when_asked():
+    r = IRLHFReward(3, 0, demos(), ramp_start=100, ramp_steps=50, bc_follows_ramp=True)
+    assert [r.bc_scale(s) for s in (0, 100, 125, 150, 900)] == [1., 1., .5, 0., 0.]
+    r.set_step(125)
+    assert r.bc_scale() == .5 and r.bc_scale() == 1. - r.ramp_w()
+    off = IRLHFReward(3, 0, demos(), ramp_start=100, ramp_steps=50)
+    assert not off.bc_follows_ramp and [off.bc_scale(s) for s in (0, 125, 900)] == [1., 1., 1.]
+
+
+def test_actor_loss_scales_the_bc_coefficient_from_the_batch():
+    import inspect
+    from ogpo.agents import ogpo as agent_module
+    src = inspect.getsource(agent_module.OGPOAgent.actor_loss)
+    assert "jnp.mean(batch[\x27bc_scale\x27]) if \x27bc_scale\x27 in batch else 1.0" in src
+    assert "self.config.bc_coeff * bc_scale * bc_loss" in src

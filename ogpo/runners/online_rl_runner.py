@@ -772,6 +772,10 @@ def run_online_rl(
             else:
                 batch = _sample_online_batch(replay_buffer, batch_size, utd_ratio, horizon_length, discount)
 
+            if wgan is not None and getattr(wgan, 'bc_follows_ramp', False):
+                batch = dict(batch)
+                batch['bc_scale'] = np.full(np.shape(batch['rewards'])[:2], wgan.bc_scale(), np.float32)
+
             # Sample success buffer at utd_ratio (= max(utd_q, utd_pi)) so batch_update can slice per phase
             batch_success = None
             success_flag = False

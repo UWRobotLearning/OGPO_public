@@ -758,14 +758,18 @@ class OGPOAgent(flax.struct.PyTreeNode):
                 fkl_rng, grad_params, batch, batch_obs_encoded, images=batch_images,
             )
 
+        # Optional per-update multiplier on the BC coefficient (IRLHF bc_follows_ramp: 1 - ramp weight),
+        # carried in the batch as a [B] array so the jitted update is not retraced.
+        bc_scale = jnp.mean(batch['bc_scale']) if 'bc_scale' in batch else 1.0
         total_loss = (pg_loss
                       + self.config.entropy_coeff * ent_loss
-                      + self.config.bc_coeff * bc_loss
+                      + self.config.bc_coeff * bc_scale * bc_loss
                       + self.config.get('fwd_kl_bc_coeff', 0.0) * fwd_kl_loss)
         info = {
             'pg_loss': pg_loss,
             'ent_loss': ent_loss,
             'bc_loss': bc_loss,
+            'bc_scale': jnp.asarray(bc_scale, jnp.float32),
             'lp': lp.mean() if hasattr(lp, 'mean') else lp,
             'lp_min': lp.min() if hasattr(lp, 'min') else lp,
             'lp_max': lp.max() if hasattr(lp, 'max') else lp,

@@ -38,12 +38,15 @@ class IRLHFReward(WGANReward):
     aux_key = 'rbm_progress'
 
     def __init__(self, observation_dim, seed, demo, *, h_coeff=.15, ramp_start=20000, ramp_steps=20000,
-                 **wgan_kwargs):
+                 bc_follows_ramp=False, **wgan_kwargs):
         super().__init__(observation_dim, seed, demo, **wgan_kwargs)
         if not (np.isfinite([h_coeff, ramp_start, ramp_steps]).all() and h_coeff >= 0
                 and ramp_start >= 0 and ramp_steps >= 0):
             raise ValueError('IRLHF reward requires finite h_coeff >= 0, ramp_start >= 0, ramp_steps >= 0')
         self.h_coeff, self.ramp_start, self.ramp_steps = float(h_coeff), int(ramp_start), int(ramp_steps)
+        # Actor BC term tied to the ramp: its weight is bc_coeff * (1 - w), so it is at full weight at the
+        # first update and gone when f is at full weight. The runner passes bc_scale() to the actor loss.
+        self.bc_follows_ramp = bool(bc_follows_ramp)
         self.learner_level = None
         self.step = 0
 
@@ -57,6 +60,10 @@ class IRLHFReward(WGANReward):
             return 1.
         return float(np.clip((step - self.ramp_start) / self.ramp_steps, 0., 1.))
 
+    def bc_scale(self, step=None):
+        """Multiplier on the actor BC coefficient: 1 - w when bc_follows_ramp, else 1."""
+        return 1. - self.ramp_w(step) if self.bc_follows_ramp else 1.
+
     # ---- training -----------------------------------------------------------------------------
     def update(self, replay):
         info = super().update(replay)
@@ -66,6 +73,7 @@ class IRLHFReward(WGANReward):
                 self.level_ema * self.learner_level + (1 - self.level_ema) * neg)
             info['learner_level'] = float(self.learner_level)
             info['ramp_w'] = self.ramp_w()
+            info['bc_scale'] = self.bc_scale()
             self._last_info = info
         return info
 
